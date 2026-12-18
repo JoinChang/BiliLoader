@@ -8,6 +8,7 @@ export const configDefaults = {
   "fall-asleep-time": 900000,
   "filter-ad": false,
   "filter-rocket-ad": false,
+  "filter-player-ad": false,
   "bv2av": false,
   "stealth-live": false,
   "hide-sidebar-pages": [],
@@ -369,6 +370,12 @@ export const onSettingsPageLoaded = async (view) => {
         onChange: async (value) => {
           await config.set("clean-share-url", value);
         },
+        margin: { marginTop: Margin.XS },
+      }),
+      new Checkbox({
+        label: "过滤播放器右侧广告",
+        defaultValue: config.get("filter-player-ad"),
+        onChange: (value) => config.set("filter-player-ad", value),
         margin: { marginTop: Margin.XS },
       }),
       ...videoCdn.components,
