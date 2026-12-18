@@ -24,7 +24,7 @@ export class Tabs extends BaseComponent {
       sliderWidth: 18,
       slideToHover: false,
       noPaddingLeft: false,
-      autoAdjustment: false,
+      autoAdjustment: true,
       onTabChange: (val) => {
         onTabChange(val);
       },

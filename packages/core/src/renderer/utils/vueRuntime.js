@@ -58,11 +58,15 @@ function findPageVueAPIs(source, mod, { find, entries }) {
   const ca = source.match(/(\w+)\s*=\s*\(\.\.\.(\w+)\)\s*=>\s*\{[^}]*createApp/);
   if (ca) { const ex = find(ca[1]); if (ex) result.createApp = mod[ex]; }
 
-  // h/createVNode
+  // 只匹配 createVNode，逐个试调页面导出的函数会触发登录等业务请求。
   for (const [, exported] of entries) {
     const fn = mod[exported];
     if (typeof fn !== 'function') continue;
-    try { if (fn('div')?.__v_isVNode) { result.h = result.createVNode = fn; break; } } catch { }
+    const body = Function.prototype.toString.call(fn);
+    if (body.includes('.__vccOpts') && body.includes('.patchFlag')) {
+      result.h = result.createVNode = fn;
+      break;
+    }
   }
 
   // ref

@@ -1,4 +1,8 @@
 @layer {
+    .app_settings .bl-settings-active ~ .settings_catalog {
+        display: none !important;
+    }
+
     .app_settings .header_tab .vui_tabs--nav-slider {
         display: block !important;
     }

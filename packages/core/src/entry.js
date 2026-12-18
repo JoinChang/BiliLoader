@@ -67,4 +67,4 @@ if (globalConfig.enableMcpServer) {
 
 // 打开主程序
 log("正在启动客户端...");
-require(path.join(process.resourcesPath, "app.asar", "_index.js"));
+require("./hooks/clientVersion.js").startClient(globalConfig.blockAppUpdate);

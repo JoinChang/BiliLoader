@@ -1,72 +1,35 @@
 const { Module } = require("module");
 const path = require("path");
-const fs = require("fs");
+const { BrowserWindow: NativeBrowserWindow } = require("electron");
 const { getLogs, clearLogs } = require("../logger.js");
 const { protocolRegister } = require("../protocol_scheme/main.js");
 const { PluginMainLoader } = require("../plugin_loader/main.js");
+const { observeBiliApp } = require("./biliApp.js");
 
 const loader = new PluginMainLoader();
 loader.initialize();
+observeBiliApp(app => loader.onBiliAppReady(app));
 
-// 禁用 App 自动更新
-function patchAutoUpdate() {
-  if (typeof biliApp === "undefined") return false;
-  try {
-    const us = biliApp.updateService;
-    const origCheck = us.checkForUpdate.bind(us);
-    us.checkForUpdate = function (autocheck) {
-      if (autocheck) {
-        this.eventsService.emitUpdateInfo({ isAvailable: false });
-        return;
-      }
-      return origCheck(autocheck);
-    };
-
-    const searchPaths = [
-      path.join(process.resourcesPath, "app.asar", "node_modules", "electron-updater"),
-    ];
-    try {
-      const versionsDir = path.join(path.dirname(process.resourcesPath), "versions");
-      const asarName = fs.readdirSync(versionsDir).find(f => f.endsWith(".asar"));
-      if (asarName) searchPaths.unshift(path.join(versionsDir, asarName, "node_modules", "electron-updater"));
-    } catch {}
-
-    for (const p of searchPaths) {
-      try { require(p).autoUpdater.autoDownload = false; break; } catch {}
-    }
-    return true;
-  } catch { return false; }
-}
-
-// Hook BrowserWindow 创建
+// Electron 22 按 constructor.name 筛选窗口，所有模块也需要共用同一个构造函数。
 function observeNewBrowserWindow(callback) {
-  const originalLoad = Module._load;
-  Module._load = (...args) => {
-    const loaded = originalLoad(...args);
-
-    if (args[0] === "electron") {
-      class HookedBrowserWindow extends loaded.BrowserWindow {
-        constructor(config) {
-          super({
-            ...config,
-            webPreferences: {
-              ...config?.webPreferences,
-              devTools: true,
-              nodeIntegrationInSubFrames: true,
-            }
-          });
-
-          callback(this);
+  class BrowserWindow extends NativeBrowserWindow {
+    constructor(config) {
+      super({
+        ...config,
+        webPreferences: {
+          ...config?.webPreferences,
+          devTools: true,
+          nodeIntegrationInSubFrames: true,
         }
-      }
-
-      return {
-        ...loaded,
-        BrowserWindow: HookedBrowserWindow
-      };
+      });
+      callback(this);
     }
+  }
 
-    return loaded;
+  const originalLoad = Module._load;
+  Module._load = function (...args) {
+    const loaded = originalLoad.apply(this, args);
+    return args[0] === "electron" ? { ...loaded, BrowserWindow } : loaded;
   };
 }
 
@@ -99,12 +62,6 @@ observeNewBrowserWindow(window => {
       ];
     }
   });
-
-  // 禁用 App 自动更新
-  const config = BiliLoader.api.readConfig();
-  if (config.blockAppUpdate) {
-    patchAutoUpdate()
-  }
 
   // 通知插件加载器
   loader.onBrowserWindowCreated(window);

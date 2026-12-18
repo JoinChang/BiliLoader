@@ -3,6 +3,17 @@ const stealth = require("./modules/stealth/main.js");
 const customCdn = require("./modules/custom-cdn/main.js");
 const webRequestRouter = require("./modules/web_request_router/main.js");
 
+exports.onBiliAppReady = (app, { readConfig }) => {
+  const timeout = readConfig()["fall-asleep-time"];
+  if (timeout === undefined) return;
+  if (!Number.isInteger(timeout) || timeout < 0 || timeout > 0x7fffffff) {
+    throw new Error(`无效的客户端自动休眠时间: ${timeout}`);
+  }
+
+  // 客户端优先读取 customConfig，负数禁用休眠，0 会立即触发。
+  app.configService.customConfig.fallAsleepTime = timeout === 0 ? -1 : timeout;
+};
+
 exports.onBrowserWindowCreated = (window, { readConfig }) => {
   // 直播间隐身
   stealth.register(window, () => !!readConfig()["stealth-live"]);
@@ -12,17 +23,4 @@ exports.onBrowserWindowCreated = (window, { readConfig }) => {
 
   // webRequest 拦截
   webRequestRouter.register(window.webContents.session);
-
-  // 自定义 App 自动休眠时间
-  if (typeof biliApp !== "undefined") {
-    const fallAsleepTime = readConfig()["fall-asleep-time"];
-    if (fallAsleepTime !== undefined) {
-      const value = fallAsleepTime === 0 ? Number.MAX_SAFE_INTEGER : fallAsleepTime;
-      Object.defineProperty(biliApp, "FALL_ASLEEP_TIME", {
-        get: () => value,
-        set: () => {},
-        configurable: true,
-      });
-    }
-  }
 };

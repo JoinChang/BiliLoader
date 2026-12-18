@@ -118,77 +118,6 @@ function createCdnLineSelects({ label, tooltipText, allNodes, type, configKey, o
 let config = null;
 let assets = null;
 
-// 不可隐藏的侧边栏项
-const SIDEBAR_PAGE_EXCLUDE = ["首页"];
-const SIDEBAR_BUTTON_EXCLUDE = ["消息", "主题", "设置"];
-
-function getSidebarPages() {
-  const wrap = document.querySelector(".app_sidebar--pages-wrap");
-  if (!wrap) return [];
-  return Array.from(wrap.querySelectorAll(":scope > li.pages-item")).map(el => {
-    const a = el.querySelector("a");
-    const label = el.textContent?.trim();
-    const href = a?.getAttribute("href");
-    return { label, value: href, el };
-  }).filter(item => item.label && !SIDEBAR_PAGE_EXCLUDE.includes(item.label));
-}
-
-function getSidebarButtons() {
-  const wrap = document.querySelector(".app_sidebar--settings");
-  if (!wrap) return [];
-  return Array.from(wrap.querySelectorAll(":scope > li.settings-item")).map(el => {
-    const title = el.getAttribute("title") || el.querySelector("[title]")?.getAttribute("title");
-    return { label: title, value: title, el };
-  }).filter(item => item.label && !SIDEBAR_BUTTON_EXCLUDE.includes(item.label));
-}
-
-function applySidebarFilter() {
-  const hiddenPages = config.get("hide-sidebar-pages") || [];
-  for (const item of getSidebarPages()) {
-    item.el.style.display = hiddenPages.includes(item.value) ? "none" : "";
-  }
-
-  const hiddenButtons = config.get("hide-sidebar-buttons") || [];
-  for (const item of getSidebarButtons()) {
-    item.el.style.display = hiddenButtons.includes(item.value) ? "none" : "";
-  }
-}
-
-const HOME_TABS = [
-  { label: "直播", value: "直播" },
-  { label: "热门", value: "热门" },
-  { label: "追番", value: "追番" },
-  { label: "影视", value: "影视" },
-];
-
-function applyHomeTabFilter() {
-  const hidden = config.get("hide-home-tabs") || [];
-  const nav = document.querySelector(".app_home .vui_tabs--nav");
-  if (!nav) return;
-
-  const items = nav.querySelectorAll(":scope > .vui_tabs--nav-item");
-  for (const el of items) {
-    const text = el.textContent?.trim();
-    if (text === "推荐") continue;
-    el.style.display = hidden.includes(text) ? "none" : "";
-  }
-
-  // 如果所有非推荐 tab 都被隐藏，隐藏整个 tab 栏
-  const allHidden = HOME_TABS.every(item => hidden.includes(item.value));
-  const tabsContainer = nav.closest(".vui_tabs");
-  if (tabsContainer) {
-    tabsContainer.style.display = allHidden ? "none" : "";
-  }
-
-  // 如果当前选中的 tab 被隐藏了，切换到推荐
-  const activeTab = nav.querySelector(".vui_tabs--nav-item-active");
-  const activeText = activeTab?.textContent?.trim();
-  if (activeText && hidden.includes(activeText)) {
-    const recommendTab = Array.from(items).find(el => el.textContent?.trim() === "推荐");
-    recommendTab?.click();
-  }
-}
-
 const TRACKING_PARAMS = ["vd_source", "spm_id_from", "from_spmid", "from"];
 
 function cleanBiliUrl(text) {
@@ -227,10 +156,14 @@ function hookShareCleanup() {
   };
 }
 
-function onBvidFound(element) {
-  const bv = element.innerText;
-  const av = dec(bv);
-  element.innerText = `av${av}`;
+function showAvNumbers() {
+  // 播放器可能同时保留空的占位节点和当前视频的 BV 号。
+  for (const element of document.querySelectorAll("span.item.bvid")) {
+    const bv = element.textContent.trim();
+    if (/^BV1[1-9A-HJ-NP-Za-km-z]{9}$/.test(bv)) {
+      element.textContent = `av${dec(bv)}`;
+    }
+  }
 }
 
 // 插件加载时触发
@@ -253,26 +186,8 @@ function cleanupObservers() {
 
 // 页面加载时触发
 export const onPageLoaded = async (url) => {
-  if (url.includes("/index.html")) {
-    applySidebarFilter();
-  }
-
   if (url.includes("#/page/home/recommends")) {
     installContextMenu(config);
-  }
-
-  if (url.includes("#/page/home/")) {
-    if (document.querySelector(".app_home .vui_tabs--nav")) {
-      applyHomeTabFilter();
-    } else {
-      const observer = trackObserver(new MutationObserver(() => {
-        if (document.querySelector(".app_home .vui_tabs--nav")) {
-          observer.disconnect();
-          applyHomeTabFilter();
-        }
-      }));
-      observer.observe(document.body, { childList: true, subtree: true });
-    }
   }
 
   if (url.includes("/player.html")) {
@@ -281,18 +196,9 @@ export const onPageLoaded = async (url) => {
     }
 
     if (config.get("bv2av")) {
-      const observer = trackObserver(new MutationObserver(() => {
-        const bvSpan = document.querySelector("span.item.bvid");
-        if (bvSpan && bvSpan.innerText.startsWith("BV")) {
-          onBvidFound(bvSpan);
-        }
-      }));
-      observer.observe(document.body, { childList: true, subtree: true });
-
-      const bvSpan = document.querySelector("span.item.bvid");
-      if (bvSpan && bvSpan.innerText.startsWith("BV")) {
-        onBvidFound(bvSpan);
-      }
+      const observer = trackObserver(new MutationObserver(showAvNumbers));
+      observer.observe(document.body, { childList: true, characterData: true, subtree: true });
+      showAvNumbers();
     }
   }
 };
@@ -304,6 +210,7 @@ export const onPageUnloaded = () => {
 
 // 设置页面加载时触发
 export const onSettingsPageLoaded = async (view) => {
+  const { getSidebarPages, getSidebarButtons, HOME_TABS, apply } = window.__bililoader_visibility;
   const rocketSvg = await assets.text("rocket.svg");
   const cdnNodes = await getCdnNodes(assets);
   const { Button, Checkbox, CheckboxGroup, Select, FlexRow, Margin, Tooltip, Toast } = window.BiliComponents;
@@ -379,7 +286,7 @@ export const onSettingsPageLoaded = async (view) => {
         options: HOME_TABS,
         onChange: async (value) => {
           await config.set("hide-home-tabs", value);
-          applyHomeTabFilter();
+          apply();
         },
       }),
       new Checkbox({
@@ -429,7 +336,7 @@ export const onSettingsPageLoaded = async (view) => {
         options: getSidebarPages(),
         onChange: async (value) => {
           await config.set("hide-sidebar-pages", value);
-          applySidebarFilter();
+          apply();
         },
       }),
       new CheckboxGroup({
@@ -438,7 +345,7 @@ export const onSettingsPageLoaded = async (view) => {
         options: getSidebarButtons(),
         onChange: async (value) => {
           await config.set("hide-sidebar-buttons", value);
-          applySidebarFilter();
+          apply();
         },
       }),
     ]

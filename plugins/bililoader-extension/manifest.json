@@ -9,8 +9,11 @@
   "injects": {
     "renderer": "./src/renderer.js",
     "main": "./src/main.js",
+    "documentStart": [
+      "./src/modules/visibility.js",
+      "./src/modules/feed-filter/inject.js"
+    ],
     "pageScripts": [
-      "./src/modules/feed-filter/inject.js",
       "./src/modules/stealth/inject.js",
       "./src/modules/custom-cdn/inject.js"
     ]

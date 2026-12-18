@@ -1,5 +1,4 @@
 const log = require("electron-log");
-const path = require("path");
 
 exports.PluginMainLoader = class {
   constructor() {
@@ -34,16 +33,24 @@ exports.PluginMainLoader = class {
     };
   }
 
-  onBrowserWindowCreated(window) {
+  _callPluginHook(hookName, target) {
     for (const pluginId in this.pluginExports) {
       const plugin = this.pluginExports[pluginId];
-      if (typeof plugin.onBrowserWindowCreated === "function") {
+      if (typeof plugin[hookName] === "function") {
         try {
-          plugin.onBrowserWindowCreated(window, this._getContext(pluginId));
+          plugin[hookName](target, this._getContext(pluginId));
         } catch (e) {
-          log.error(`[BiliLoader] 插件 ${pluginId} 的 onBrowserWindowCreated 执行出错：`, e);
+          log.error(`[BiliLoader] 插件 ${pluginId} 的 ${hookName} 执行出错：`, e);
         }
       }
     }
+  }
+
+  onBiliAppReady(app) {
+    this._callPluginHook("onBiliAppReady", app);
+  }
+
+  onBrowserWindowCreated(window) {
+    this._callPluginHook("onBrowserWindowCreated", window);
   }
 }

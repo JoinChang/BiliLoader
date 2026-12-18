@@ -1,6 +1,6 @@
 const { contextBridge, ipcRenderer, webFrame } = require("electron");
 
-(async () => {
+module.exports = (async () => {
   const preloadErrors = {};
 
   for (const [pluginId, plugin] of Object.entries(BiliLoader.plugins)) {
@@ -26,7 +26,7 @@ const { contextBridge, ipcRenderer, webFrame } = require("electron");
         for (const scriptPath of pageScripts) {
           const response = await fetch(`local:///${scriptPath}`);
           const code = await response.text();
-          webFrame.executeJavaScriptInIsolatedWorld(0, [
+          await webFrame.executeJavaScriptInIsolatedWorld(0, [
             { code: configCode },
             { code },
           ]);

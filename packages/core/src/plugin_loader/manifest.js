@@ -1,5 +1,6 @@
 const fs = require("fs");
 const path = require("path");
+const { ipcMain } = require("electron");
 const { log } = require("../logger.js");
 
 // 获取插件目录路径列表
@@ -101,6 +102,13 @@ function getPlugins() {
   return sorted;
 }
 
+const earlyScripts = [];
+ipcMain.on("BiliLoader.documentStart", event => {
+  event.returnValue = earlyScripts.map(script => ({
+    ...script, config: BiliLoader.api.readConfig(script.id),
+  }));
+});
+
 // 启动插件加载流程
 function loadPluginsIfEnabled() {
   const globalConfig = BiliLoader.api.readConfig();
@@ -119,6 +127,17 @@ function loadPluginsIfEnabled() {
   }
 
   BiliLoader.plugins = plugins;
+  // 在主进程缓存首屏脚本，页面启动时只需同步获取一次脚本和当前配置。
+  for (const [id, plugin] of Object.entries(plugins)) {
+    const scripts = plugin.manifest.injects?.documentStart;
+    if (!scripts?.length) continue;
+    try {
+      const sources = scripts.map(file => fs.readFileSync(path.join(plugin.path.plugin, file), "utf8"));
+      earlyScripts.push({ id, sources });
+    } catch (error) {
+      log(`插件 ${id} 首屏脚本读取失败: ${error.message}`);
+    }
+  }
   log(`插件加载完成，共 ${Object.keys(plugins).length} 个插件`);
 }
 

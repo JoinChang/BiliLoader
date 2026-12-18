@@ -25,6 +25,14 @@ window.BiliComponents = Object.freeze(Components);
   const loader = new PluginRendererLoader();
   await loader.initialize();
 
+  async function loadPage(url) {
+    await loader.onPageLoaded(url);
+    if (isMainPage && url === location.href && url.includes("#/page/settings")) {
+      const view = await PluginConfigView.createInstance();
+      if (view) await loader.onSettingsPageLoaded(view);
+    }
+  }
+
   // 主界面：显示通知和设置页
   if (isMainPage) {
     await new Notification({
@@ -40,15 +48,10 @@ window.BiliComponents = Object.freeze(Components);
 
       await loader.onPageUnloaded(lastUrl);
       lastUrl = url;
-      await loader.onPageLoaded(url);
-
-      if (url.includes("#/page/settings")) {
-        const view = await PluginConfigView.createInstance();
-        view && await loader.onSettingsPageLoaded(view);
-      }
+      await loadPage(url);
     });
   }
 
   // 所有页面都触发初始 onPageLoaded
-  await loader.onPageLoaded(location.href);
+  await loadPage(location.href);
 })();

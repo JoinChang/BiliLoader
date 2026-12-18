@@ -47,64 +47,68 @@ export class PluginConfigView {
     });
     await config.load();
 
-    const view = new PluginConfigView(config);
-    const headerSlot = document.querySelector(".header_slot");
-    if (headerSlot && headerSlot.querySelectorAll(".vui_tabs--nav-item").length > 1) {
-      return null;
-    }
+    // 路由先完成，首次打开设置页时客户端可能还在加载组件。
+    const page = await new Promise(resolve => {
+      const observer = new MutationObserver(check);
+      function check() {
+        const settings = document.querySelector(".app_settings");
+        const active = location.hash.startsWith("#/page/settings");
+        if (active && (!settings?.querySelector(".header_slot .vui_tabs--nav-item")
+          || !settings.querySelector(".settings_content--wrapper"))) return;
+        observer.disconnect();
+        navigation.removeEventListener("navigatesuccess", check);
+        resolve(active ? settings : null);
+      }
+      observer.observe(document.body, { childList: true, subtree: true });
+      navigation.addEventListener("navigatesuccess", check);
+      check();
+    });
+    if (!page || page.querySelector('[data-bl-tab="BiliLoader"]')) return null;
 
-    view.initialize();
+    const header = page.querySelector(".header_slot > div");
+    const original = page.querySelector(".settings_content--wrapper");
+    const view = new PluginConfigView(config);
+    view.injectStyle();
+    view.initializeSettingsWrapper(original);
+    view.renderTabs(header, original);
+    view.renderSettingsWrapper();
+    view._renderPluginSettings();
+    createAboutSection(view);
     return view;
   }
 
-  initialize() {
-    this.injectStyle();
-    this.renderTabs();
-    this.initializeSettingsWrapper();
-    this.renderSettingsWrapper();
-    this._renderPluginSettings();
-    createAboutSection(this);
-  }
-
   injectStyle() {
+    const href = "local://root/src/renderer/assets/styles.css";
+    if (document.head.querySelector(`link[href="${href}"]`)) return;
     const style = document.createElement("link");
     style.rel = "stylesheet";
-    style.type = "text/css";
-    style.href = "local://root/src/renderer/assets/styles.css";
+    style.href = href;
     document.head.appendChild(style);
   }
 
-  renderTabs() {
-    const { render } = Vue;
-
+  renderTabs(header, original) {
+    const scroller = original.parentElement;
+    const scrollPositions = { Settings: 0, BiliLoader: 0 };
+    let active = "Settings";
     const vnode = new Tabs({
-      defaultValue: "Settings",
+      defaultValue: active,
       tabs: [
         { label: "设置", value: "Settings" },
         { label: "BiliLoader", value: "BiliLoader" },
       ],
       onTabChange: (tab) => {
-        document.getElementsByClassName("settings_content--wrapper").forEach((item) => {
-          item.style.display = "none";
-        });
-        const current_wrapper = document.querySelector(`.settings_content--wrapper[data-bl-tab="${tab}"]`);
-        if (current_wrapper) {
-          current_wrapper.style.display = "block";
-        }
+        scrollPositions[active] = scroller.scrollTop;
+        active = tab;
+        const showPlugins = tab === "BiliLoader";
+        original.style.display = showPlugins ? "none" : "";
+        this.settings_wrapper.style.display = showPlugins ? "" : "none";
+        scroller.classList.toggle("bl-settings-active", showPlugins);
+        scroller.scrollTop = scrollPositions[tab];
       },
     }).renderVNode();
     vnode.appContext = app.__vue_app__._context;
-
-    const tabs_wrapper = document.querySelector(".header_slot>div");
-    tabs_wrapper.innerHTML = "";
-    render(vnode, tabs_wrapper);
-
-    // VTabs 的 indicator 位置依赖 DOM layout，需要等渲染完成后触发重算
-    Vue.nextTick(() => {
-      requestAnimationFrame(() => {
-        window.dispatchEvent(new Event("resize"));
-      });
-    });
+    header.replaceChildren();
+    Vue.render(vnode, header);
   }
 
   renderSettingsWrapper() {
@@ -141,17 +145,13 @@ export class PluginConfigView {
 
   }
 
-  initializeSettingsWrapper() {
-    const original_wrapper = document.querySelector(".settings_content--wrapper");
-    original_wrapper.setAttribute("data-bl-tab", "Settings");
-
-    const wrapper = original_wrapper.cloneNode(true);
-    wrapper.setAttribute("data-bl-tab", "BiliLoader");
-    wrapper.setAttribute("style", "display: none;");
-    wrapper.innerHTML = "";
-
+  initializeSettingsWrapper(original) {
+    original.dataset.blTab = "Settings";
+    const wrapper = original.cloneNode(false);
+    wrapper.dataset.blTab = "BiliLoader";
+    wrapper.style.display = "none";
     this.settings_wrapper = wrapper;
-    original_wrapper.parentNode.appendChild(wrapper);
+    original.after(wrapper);
   }
 
   createSettingsItem({ name, className, children }) {
