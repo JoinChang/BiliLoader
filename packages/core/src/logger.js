@@ -1,4 +1,4 @@
-const log = require("electron-log");
+const log = require("./init/clientLog.js");
 
 const logBuffer = [];
 

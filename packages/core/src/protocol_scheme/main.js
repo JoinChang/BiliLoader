@@ -1,5 +1,7 @@
 const { app, protocol, net } = require("electron");
 const path = require("path");
+const { pathToFileURL } = require("url");
+const { linuxPort } = require("../init/paths.js");
 
 app.on("ready", () => {
   const schemes = ["local"];
@@ -13,8 +15,9 @@ protocol.registerSchemesAsPrivileged([
     scheme: "local",
     privileges: {
       standard: false,
+      secure: linuxPort,
       allowServiceWorkers: true,
-      corsEnabled: false,
+      corsEnabled: linuxPort,
       supportFetchAPI: true,
       stream: true,
       bypassCSP: true
@@ -33,52 +36,44 @@ function safePath(baseDir, filePath) {
   return resolved;
 }
 
-exports.protocolRegister = (protocol) => {
-  const intercepted = protocol.isProtocolIntercepted("local");
-
-  if (!intercepted) {
-    protocol.interceptFileProtocol("local", (req, callback) => {
-      const { host, pathname } = new URL(decodeURI(req.url));
-      const filepath = path.normalize(pathname.slice(1));
-
-      let fullPath = null;
-      switch (host) {
-        case "root":
-          fullPath = safePath(BiliLoader.path.root, filepath);
-          break;
-        case "profile":
-          fullPath = safePath(BiliLoader.path.profile, filepath);
-          break;
-        case "plugin": {
-          const parts = filepath.split(path.sep);
-          const pluginId = parts[0];
-          const assetPath = parts.slice(1).join(path.sep);
-          const plugin = BiliLoader.plugins?.[pluginId];
-          const assetsDir = plugin?.path?.assets;
-          if (assetsDir) {
-            fullPath = safePath(assetsDir, assetPath);
-          }
-          break;
-        }
-        default:
-          if (host) {
-            fullPath = safePath(path.join(app.getPath("userData"), host), filepath);
-          } else {
-            // 空 host = 绝对路径（插件 renderer 等），校验是否在允许的目录内
-            const resolved = path.resolve(filepath);
-            const allowed = [BiliLoader.path.root, BiliLoader.path.profile, BiliLoader.path.plugins, BiliLoader.path.builtinPlugins];
-            if (allowed.some(dir => resolved.startsWith(path.resolve(dir) + path.sep))) {
-              fullPath = resolved;
-            }
-          }
-          break;
-      }
-
-      if (fullPath) {
-        callback({ path: fullPath });
-      } else {
-        callback({ error: -6 }); // FILE_NOT_FOUND
-      }
-    });
+function resolveFile(url) {
+  const { host, pathname } = new URL(url);
+  const filepath = path.normalize(decodeURI(pathname.slice(1)));
+  switch (host) {
+    case "root":
+      return safePath(BiliLoader.path.root, filepath);
+    case "profile":
+      return linuxPort ? null : safePath(BiliLoader.path.profile, filepath);
+    case "plugin": {
+      const [pluginId, ...parts] = filepath.split(path.sep);
+      const assets = BiliLoader.plugins[pluginId]?.path?.assets;
+      return assets && safePath(assets, parts.join(path.sep));
+    }
+    default:
+      if (host) return linuxPort ? null : safePath(path.join(app.getPath("userData"), host), filepath);
+      // 空 host 表示插件脚本的绝对路径。
+      const resolved = path.resolve(filepath);
+      const allowed = [BiliLoader.path.root, BiliLoader.path.plugins, BiliLoader.path.builtinPlugins];
+      if (!linuxPort) allowed.push(BiliLoader.path.profile);
+      return allowed.some(dir => resolved.startsWith(path.resolve(dir) + path.sep)) ? resolved : null;
   }
+}
+
+exports.protocolRegister = (protocol) => {
+  if (protocol.isProtocolIntercepted("local")) return;
+  if (linuxPort) {
+    protocol.handle("local", async req => {
+      const file = resolveFile(req.url);
+      if (!file) return new Response(null, { status: 404 });
+      const response = await net.fetch(pathToFileURL(file).href);
+      const headers = new Headers(response.headers);
+      headers.set("Access-Control-Allow-Origin", "https://bilipc.bilibili.com");
+      return new Response(response.body, { headers, status: response.status });
+    });
+    return;
+  }
+  protocol.interceptFileProtocol("local", (req, callback) => {
+    const file = resolveFile(req.url);
+    callback(file ? { path: file } : { error: -6 });
+  });
 };

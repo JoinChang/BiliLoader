@@ -3,7 +3,7 @@ const path = require("path");
 const os = require("os");
 const https = require("https");
 const { execFileSync } = require("child_process");
-const log = require("electron-log");
+const log = require("./clientLog.js");
 
 const ALLOWED_HOSTS = ["github.com", "api.github.com", "codeload.github.com", "objects.githubusercontent.com"];
 const MAX_REDIRECTS = 5;

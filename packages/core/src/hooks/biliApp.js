@@ -1,4 +1,5 @@
-const log = require("electron-log");
+const log = require("../init/clientLog.js");
+const { installUpdateHook } = require("./clientUpdate.js");
 
 function blockAutoUpdate({ configService, updateService }) {
   // 增量包由客户端独立检查，不经过 electron-updater。
@@ -22,6 +23,13 @@ function blockAutoUpdate({ configService, updateService }) {
 exports.observeBiliApp = (onReady) => {
   const { blockAppUpdate = true } = BiliLoader.api.readConfig();
   function initialize(app) {
+    if (process.platform === "win32") {
+      try {
+        installUpdateHook();
+      } catch (error) {
+        log.error("[BiliLoader] 注册客户端更新后自动注入失败", error);
+      }
+    }
     if (blockAppUpdate) {
       try {
         blockAutoUpdate(app);

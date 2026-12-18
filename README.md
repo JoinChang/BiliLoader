@@ -20,20 +20,17 @@ BiliLoader 是一款为哔哩哔哩 PC 客户端实现的插件加载器。
 
 ## 安装方法
 
-1. 将 `BiliLoader` 放到任意目录（如 `C:\BiliLoader`）。
-2. 打开终端，运行安装脚本：
+将 BiliLoader 解压到固定目录并保留。完全退出哔哩哔哩后，按下表安装。安装脚本会自动查找客户端，使用客户端自带的运行环境离线安装。
 
-    ```bash
-    # 自动查找客户端
-    npm run setup
+| 平台 | 在 BiliLoader 目录中安装 | 安装后启动 |
+| --- | --- | --- |
+| Windows | 双击 `setup.cmd`，也可将客户端目录或 `哔哩哔哩.exe` 拖到脚本上 | 原来的哔哩哔哩快捷方式 |
+| Linux（msojocs/bilibili-linux 解压版） | `sh setup.sh`，或 `sh setup.sh "/路径/到/bilibili"` 指定含 `app` 和 `electron` 的目录 | 应用菜单中的「哔哩哔哩 (BiliLoader)」 |
+| macOS（实验性） | `sh setup.sh`，或 `sh setup.sh "/Applications/哔哩哔哩.app"` | 本地签名的副本 `~/Applications/哔哩哔哩 (BiliLoader).app` |
 
-    # 手动指定客户端安装目录
-    npm run setup -- --app D:\bilibili
-    ```
+启动后在设置中查看 BiliLoader 标签页。已安装 Node.js 的用户也可以运行 `npm run setup`，或用 `npm run setup -- --app "客户端路径"` 指定安装位置。
 
-3. 重新启动哔哩哔哩客户端，BiliLoader 将自动加载。
-
-> 客户端更新后需要重新运行安装脚本。
+Windows 通过客户端内置更新器安装新版后会自动恢复注入。独立安装包覆盖安装或 macOS 原版更新后，请重新运行安装脚本。Linux 移植版的启动入口直接加载原目录中的客户端，移动客户端后请重新运行脚本。
 
 ## 数据目录
 

@@ -3,6 +3,7 @@ const path = require("path");
 const { createHash } = require("crypto");
 const { app } = require("electron");
 const { log } = require("../logger.js");
+const { linuxPort } = require("../init/paths.js");
 
 // 客户端按 .version 的原始内容命名增量包。修订版的标记可能与 package.json 不同。
 function archiveName(version) {
@@ -58,6 +59,11 @@ function startPrevious(entry, marker, { previous, pending, clientFs, staged }) {
 }
 
 exports.startClient = (blockAppUpdate = true) => {
+  if (linuxPort) {
+    // 独立 Electron 启动的移植版保留原始入口，自行处理版本更新。
+    require(app.getAppPath());
+    return;
+  }
   const root = path.join(process.resourcesPath, "app.asar");
   const entry = path.join(root, "_index.js");
   const dir = path.join(app.getPath("userData"), "resource");

@@ -10,4 +10,6 @@ function getProfilePath() {
     : path.join(os.homedir(), ".config", "BiliLoader");
 }
 
-module.exports = { getProfilePath };
+const linuxPort = process.platform === "linux" && process.defaultApp === true;
+
+module.exports = { getProfilePath, linuxPort };

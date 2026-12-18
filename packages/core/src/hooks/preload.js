@@ -1,3 +1,6 @@
+// Linux 移植版按会话注册脚本，同一会话还包含站外页面。
+if (process.platform === "linux" && location.protocol !== "file:" && location.origin !== "https://bilipc.bilibili.com") return;
+
 // 框架内部脚本执行
 Object.defineProperty(globalThis, "runPreloadScript", {
   configurable: false,

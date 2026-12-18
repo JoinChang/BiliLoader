@@ -1,6 +1,7 @@
 const fs = require("fs");
 const path = require("path");
-const log = require("electron-log");
+const log = require("./clientLog.js");
+const defaults = require("./defaults.json");
 
 function ensureDirectories(paths) {
   for (const dir of paths) {
@@ -29,12 +30,7 @@ function readConfig(pluginId) {
     return JSON.parse(data);
   } catch (e) {
     if (configPath === BiliLoader.path.config) {
-      return {
-        enabled: true,
-        blockAppUpdate: true,
-        enableMcpServer: false,
-        mcpDebugPort: 9222,
-      };
+      return { ...defaults };
     }
     return {};
   }

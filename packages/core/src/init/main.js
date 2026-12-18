@@ -1,5 +1,5 @@
 const electron = require("electron");
-const log = require("electron-log");
+const log = require("./clientLog.js");
 const path = require("path");
 const pkg = require("../../package.json");
 
@@ -11,6 +11,7 @@ const { getProfilePath } = require("./paths.js");
 const CORE_DIR = path.resolve(__dirname, "../..");
 const BILILOADER_ROOT = path.resolve(CORE_DIR, "../..");
 const BILILOADER_PROFILE = getProfilePath();
+const clientRoot = electron.app.getAppPath();
 
 // 通用缓存
 const _cache = new Map();
@@ -33,7 +34,7 @@ const BiliLoader = {
     electron: process.versions.electron,
   },
   package: {
-    get bilibili() { return require(path.join(process.resourcesPath, "app.asar", "package.json")); },
+    get bilibili() { return require(path.join(clientRoot, "package.json")); },
     bili_loader: pkg,
   },
   api: {

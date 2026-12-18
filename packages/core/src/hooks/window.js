@@ -53,15 +53,17 @@ observeNewBrowserWindow(window => {
     clearLogs();
   });
 
-  // 注入 Preload 脚本
-  window.webContents._getPreloadPaths = new Proxy(window.webContents._getPreloadPaths, {
-    apply(target, thisArg, argArray) {
-      return [
-        ...Reflect.apply(target, thisArg, argArray),
-        path.join(BiliLoader.path.root, "src/hooks/preload.js")
-      ];
+  // 新版 Electron 按会话注册，多个窗口共享会话时只注册一次。
+  const { session } = window.webContents;
+  const preload = path.join(BiliLoader.path.root, "src/hooks/preload.js");
+  if (session.registerPreloadScript) {
+    if (!session.getPreloadScripts().some(script => script.filePath === preload)) {
+      session.registerPreloadScript({ type: "frame", filePath: preload });
     }
-  });
+  } else {
+    const getPreloadPaths = window.webContents._getPreloadPaths.bind(window.webContents);
+    window.webContents._getPreloadPaths = () => [...getPreloadPaths(), preload];
+  }
 
   // 通知插件加载器
   loader.onBrowserWindowCreated(window);
