@@ -27,8 +27,8 @@ async function findVueChunk() {
 
   const chunkText = await (await fetch(resolveURL(firstChunk))).text();
 
-  // 旧版: runtime-dom 独立文件
-  const legacyMatch = chunkText.match(/(.+?runtime-dom\.esm-bundler.+?;)/);
+  // 从行首匹配旧版独立的 runtime-dom，避免在播放器的长行里逐字符重试。
+  const legacyMatch = chunkText.match(/^(.+?runtime-dom\.esm-bundler.+?;)/m);
   if (legacyMatch) return { legacy: true, importLine: legacyMatch[1] };
 
   // 新版: 如果当前 chunk 就包含 __v_isVNode（是 Vue chunk），直接用

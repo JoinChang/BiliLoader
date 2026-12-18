@@ -9,10 +9,11 @@ import "./renderer/utils/assets.js";
 window.BiliComponents = Object.freeze(Components);
 
 (async () => {
-  const isMainPage = location.href.includes("/index.html");
+  const isMainPage = location.pathname.endsWith("/index.html");
+  const isPlayerPage = location.pathname.endsWith("/player.html");
 
   // 加载 Vue 运行时
-  if (isMainPage) {
+  if (isMainPage || isPlayerPage) {
     try {
       await getVueRuntime();
       console.log("[Renderer] Vue Runtime Loaded");
