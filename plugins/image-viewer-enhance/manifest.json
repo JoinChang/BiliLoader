@@ -1,0 +1,11 @@
+{
+  "manifest_version": 1,
+  "id": "image-viewer-enhance",
+  "type": "extension",
+  "name": "图片浏览增强",
+  "version": "1.0.0",
+  "description": "为动态、视频评论等图片预览添加工具栏，支持缩放、拖动、旋转、保存原图、复制图片和链接。",
+  "injects": {
+    "renderer": "src/renderer.js"
+  }
+}
