@@ -3,6 +3,9 @@ import {
 } from "../components/index.js";
 import { ConfigManager } from "../utils/config.js";
 import { createAboutSection } from "./AboutSection.js";
+import { mountPluginsView } from "./PluginsView.js";
+
+let unsubscribeGlobalConfig = null;
 
 const PluginConfigPanel = {
   props: {
@@ -35,7 +38,9 @@ export class PluginConfigView {
   constructor(config) {
     this.config = config;
     this.settings_wrapper = null;
+    this.plugins_wrapper = null;
     this.settings_items = Vue.reactive([]);
+    this._pluginsView = null;
   }
 
   static async createInstance() {
@@ -44,6 +49,8 @@ export class PluginConfigView {
       blockAppUpdate: true,
       enableMcpServer: false,
       mcpDebugPort: 9222,
+      disabledPlugins: [],
+      pluginRegistries: [],
     });
     await config.load();
 
@@ -68,11 +75,19 @@ export class PluginConfigView {
     const header = page.querySelector(".header_slot > div");
     const original = page.querySelector(".settings_content--wrapper");
     const view = new PluginConfigView(config);
+    unsubscribeGlobalConfig?.();
+    unsubscribeGlobalConfig = BiliLoader.api.onConfigChanged?.((changedId, nextConfig) => {
+      if (changedId !== "") return;
+      config.applyRemoteConfig(nextConfig);
+      view._pluginsView?.syncConfig();
+      view._pluginsView?.refreshPlugins();
+    }) || null;
     view.injectStyle();
     view.initializeSettingsWrapper(original);
     view.renderTabs(header, original);
     view.renderSettingsWrapper();
     view._renderPluginSettings();
+    view._pluginsView = mountPluginsView(view.plugins_wrapper, { config });
     createAboutSection(view);
     return view;
   }
@@ -88,21 +103,22 @@ export class PluginConfigView {
 
   renderTabs(header, original) {
     const scroller = original.parentElement;
-    const scrollPositions = { Settings: 0, BiliLoader: 0 };
+    const scrollPositions = { Settings: 0, BiliLoader: 0, Plugins: 0 };
     let active = "Settings";
     const vnode = new Tabs({
       defaultValue: active,
       tabs: [
         { label: "设置", value: "Settings" },
         { label: "BiliLoader", value: "BiliLoader" },
+        { label: "插件", value: "Plugins" },
       ],
       onTabChange: (tab) => {
         scrollPositions[active] = scroller.scrollTop;
         active = tab;
-        const showPlugins = tab === "BiliLoader";
-        original.style.display = showPlugins ? "none" : "";
-        this.settings_wrapper.style.display = showPlugins ? "" : "none";
-        scroller.classList.toggle("bl-settings-active", showPlugins);
+        original.style.display = tab === "Settings" ? "" : "none";
+        this.settings_wrapper.style.display = tab === "BiliLoader" ? "" : "none";
+        this.plugins_wrapper.style.display = tab === "Plugins" ? "" : "none";
+        scroller.classList.toggle("bl-settings-active", tab !== "Settings");
         scroller.scrollTop = scrollPositions[tab];
       },
     }).renderVNode();
@@ -147,11 +163,17 @@ export class PluginConfigView {
 
   initializeSettingsWrapper(original) {
     original.dataset.blTab = "Settings";
-    const wrapper = original.cloneNode(false);
-    wrapper.dataset.blTab = "BiliLoader";
-    wrapper.style.display = "none";
-    this.settings_wrapper = wrapper;
-    original.after(wrapper);
+    const settingsWrapper = original.cloneNode(false);
+    settingsWrapper.dataset.blTab = "BiliLoader";
+    settingsWrapper.style.display = "none";
+    this.settings_wrapper = settingsWrapper;
+
+    const pluginsWrapper = original.cloneNode(false);
+    pluginsWrapper.dataset.blTab = "Plugins";
+    pluginsWrapper.style.display = "none";
+    this.plugins_wrapper = pluginsWrapper;
+
+    original.after(settingsWrapper, pluginsWrapper);
   }
 
   createSettingsItem({ name, className, children }) {

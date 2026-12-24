@@ -27,7 +27,11 @@ function readConfig(pluginId) {
   const configPath = getConfigPath(pluginId);
   try {
     const data = fs.readFileSync(configPath, "utf-8");
-    return JSON.parse(data);
+    const parsed = JSON.parse(data);
+    if (configPath === BiliLoader.path.config) {
+      return { ...defaults, ...parsed };
+    }
+    return parsed;
   } catch (e) {
     if (configPath === BiliLoader.path.config) {
       return { ...defaults };

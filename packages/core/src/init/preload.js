@@ -4,6 +4,17 @@ function invokeAPI(method, args) {
   return ipcRenderer.invoke("BiliLoader.BiliLoader.api", method, args);
 }
 
+const configChangedListeners = new Set();
+ipcRenderer.on("BiliLoader.configChanged", (_event, pluginId, config) => {
+  for (const listener of configChangedListeners) {
+    try {
+      listener(pluginId, config);
+    } catch (e) {
+      console.error("[BiliLoader] configChanged 回调执行失败:", e);
+    }
+  }
+});
+
 // 在 Preload 中注入 BiliLoader 对象
 Object.defineProperty(globalThis, "BiliLoader", {
   value: {
@@ -15,6 +26,19 @@ Object.defineProperty(globalThis, "BiliLoader", {
       openFolder: (...args) => invokeAPI("openFolder", args),
       relaunch: () => invokeAPI("relaunch", []),
       updateBiliLoader: (...args) => invokeAPI("updateBiliLoader", args),
+      listPlugins: () => invokeAPI("listPlugins", []),
+      setPluginEnabled: (...args) => invokeAPI("setPluginEnabled", args),
+      installPluginFromRemote: (...args) => invokeAPI("installPluginFromRemote", args),
+      installPluginFromLocal: (...args) => invokeAPI("installPluginFromLocal", args),
+      uninstallPlugin: (...args) => invokeAPI("uninstallPlugin", args),
+      checkPluginUpdate: (...args) => invokeAPI("checkPluginUpdate", args),
+      fetchPluginRegistry: (...args) => invokeAPI("fetchPluginRegistry", args),
+      openPluginFolder: (...args) => invokeAPI("openPluginFolder", args),
+      onConfigChanged: (listener) => {
+        if (typeof listener !== "function") return () => {};
+        configChangedListeners.add(listener);
+        return () => configChangedListeners.delete(listener);
+      },
       setCache: (...args) => invokeAPI("setCache", args),
       getCache: (...args) => invokeAPI("getCache", args),
     },

@@ -2,5 +2,7 @@
   "enabled": true,
   "blockAppUpdate": true,
   "enableMcpServer": false,
-  "mcpDebugPort": 9222
+  "mcpDebugPort": 9222,
+  "disabledPlugins": [],
+  "pluginRegistries": []
 }

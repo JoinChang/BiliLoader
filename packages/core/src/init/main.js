@@ -6,6 +6,16 @@ const pkg = require("../../package.json");
 const { ensureDirectories, readConfig, writeConfig } = require("./config.js");
 const { updateBiliLoader } = require("./updater.js");
 const { getProfilePath } = require("./paths.js");
+const {
+  listPlugins,
+  setPluginEnabled,
+  installPluginFromRemote,
+  installPluginFromLocal,
+  uninstallPlugin,
+  checkPluginUpdate,
+  fetchPluginRegistry,
+  openPluginFolder,
+} = require("../plugin_loader/manager.js");
 
 // 路径
 const CORE_DIR = path.resolve(__dirname, "../..");
@@ -44,10 +54,19 @@ const BiliLoader = {
     openFolder: (...args) => electron.shell.showItemInFolder(...args),
     relaunch: () => { electron.app.relaunch(); electron.app.quit(); },
     updateBiliLoader,
+    listPlugins,
+    setPluginEnabled,
+    installPluginFromRemote,
+    installPluginFromLocal,
+    uninstallPlugin,
+    checkPluginUpdate,
+    fetchPluginRegistry,
+    openPluginFolder,
     setCache: (key, value) => _cache.set(key, value),
     getCache: (key) => _cache.get(key),
   },
   plugins: {},
+  pluginErrors: {},
 };
 
 // 初始化
@@ -75,6 +94,9 @@ ipcMain.on("BiliLoader.readPluginConfig", (event, pluginId) => {
 const API_WHITELIST = new Set([
   "readConfig", "writeConfig", "openExternal", "openFolder",
   "relaunch", "updateBiliLoader", "setCache", "getCache",
+  "listPlugins", "setPluginEnabled", "installPluginFromRemote",
+  "installPluginFromLocal", "uninstallPlugin", "checkPluginUpdate",
+  "fetchPluginRegistry", "openPluginFolder",
 ]);
 
 ipcMain.handle("BiliLoader.BiliLoader.api", async (event, method, args) => {

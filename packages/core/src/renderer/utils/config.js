@@ -67,6 +67,13 @@ export class ConfigManager {
     window.__bililoader_pluginConfig__[this.pluginId] = { ...this.config };
   }
 
+  applyRemoteConfig(remoteConfig) {
+    if (!remoteConfig || typeof remoteConfig !== "object") return;
+    this.config = { ...this.defaults, ...remoteConfig };
+    this.loaded = true;
+    this._syncToPageWorld();
+  }
+
   onChange(listener) {
     this._listeners.push(listener);
     return () => {

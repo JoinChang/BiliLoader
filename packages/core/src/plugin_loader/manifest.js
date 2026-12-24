@@ -3,6 +3,21 @@ const path = require("path");
 const { ipcMain } = require("electron");
 const { log } = require("../logger.js");
 
+const PLUGIN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const SOURCE_META_FILE = ".bililoader-source.json";
+
+function isValidPluginId(id) {
+  return typeof id === "string" && id.length > 0 && id.length <= 128 && PLUGIN_ID_RE.test(id) && !id.includes("..");
+}
+
+function resolveSafePluginSubpath(pluginPath, relativePath) {
+  if (typeof relativePath !== "string" || !relativePath.trim()) return null;
+  const root = path.resolve(pluginPath);
+  const resolved = path.resolve(root, relativePath);
+  if (resolved !== root && !resolved.startsWith(root + path.sep)) return null;
+  return resolved;
+}
+
 // 获取插件目录路径列表
 function getPluginPaths(basePath) {
   if (!fs.existsSync(basePath)) {
@@ -17,7 +32,7 @@ function getPluginPaths(basePath) {
   }
 
   return fs.readdirSync(basePath, { withFileTypes: true })
-    .filter(entry => entry.isDirectory())
+    .filter(entry => entry.isDirectory() && !entry.name.startsWith("."))
     .map(entry => path.join(basePath, entry.name));
 }
 
@@ -34,53 +49,99 @@ function getPluginManifest(pluginPath) {
   }
 }
 
-// 检查文件是否存在且是文件
-function safeFile(path) {
+function readPluginSourceMeta(pluginPath) {
+  const metaPath = path.join(pluginPath, SOURCE_META_FILE);
   try {
-    return fs.statSync(path).isFile() ? path : null;
+    if (!fs.existsSync(metaPath)) return null;
+    const parsed = JSON.parse(fs.readFileSync(metaPath, "utf-8"));
+    return parsed && typeof parsed === "object" ? parsed : null;
   } catch {
     return null;
   }
 }
 
-// 获取所有插件信息（从代码目录和 profile 目录加载）
-function getPlugins() {
-  const plugins = {};
-  const dirs = [BiliLoader.path.plugins, BiliLoader.path.builtinPlugins].filter(Boolean);
-  const seen = new Set();
-  const pluginPaths = dirs.flatMap(d => getPluginPaths(d));
+// 检查文件是否存在且是文件
+function safeFile(filePath) {
+  if (!filePath) return null;
+  try {
+    return fs.statSync(filePath).isFile() ? filePath : null;
+  } catch {
+    return null;
+  }
+}
 
-  for (const pluginPath of pluginPaths) {
-    const manifest = getPluginManifest(pluginPath);
-    if (!manifest || !manifest.id) continue;
-    if (seen.has(manifest.id)) continue; // profile 目录的插件优先级更高（先加载）
-    seen.add(manifest.id);
+function buildPluginEntry(pluginPath, manifest, source) {
+  const injects = manifest.injects || {};
+  const pluginId = manifest.id;
+  const assetsDir = manifest.assets
+    ? resolveSafePluginSubpath(pluginPath, manifest.assets)
+    : null;
 
-    log("发现插件:", manifest.name);
-
-    const injects = manifest.injects || {};
-    const pluginId = manifest.id;
-
-    const assetsDir = manifest.assets
-      ? path.join(pluginPath, manifest.assets)
-      : null;
-
-    plugins[pluginId] = {
-      manifest,
-      path: {
-        plugin: pluginPath,
-        data: path.join(BiliLoader.path.data, pluginId),
-        assets: assetsDir && fs.existsSync(assetsDir) ? assetsDir : null,
-        injects: {
-          main: safeFile(path.join(pluginPath, injects.main || "")),
-          preload: safeFile(path.join(pluginPath, injects.preload || "")),
-          renderer: safeFile(path.join(pluginPath, injects.renderer || "")),
-          pageScripts: (injects.pageScripts || [])
-            .map(p => safeFile(path.join(pluginPath, p)))
-            .filter(Boolean),
-        }
+  return {
+    manifest,
+    source,
+    overridesBuiltin: false,
+    installSource: source === "user" ? readPluginSourceMeta(pluginPath) : null,
+    path: {
+      plugin: pluginPath,
+      data: path.join(BiliLoader.path.data, pluginId),
+      assets: assetsDir && fs.existsSync(assetsDir) ? assetsDir : null,
+      injects: {
+        main: safeFile(resolveSafePluginSubpath(pluginPath, injects.main)),
+        preload: safeFile(resolveSafePluginSubpath(pluginPath, injects.preload)),
+        renderer: safeFile(resolveSafePluginSubpath(pluginPath, injects.renderer)),
+        pageScripts: (Array.isArray(injects.pageScripts) ? injects.pageScripts : [])
+          .map(p => safeFile(resolveSafePluginSubpath(pluginPath, p)))
+          .filter(Boolean),
       }
-    };
+    }
+  };
+}
+
+// 扫描所有已安装插件（profile 用户插件优先于内置插件）
+function scanAllPlugins() {
+  const plugins = {};
+  const builtinIds = new Set();
+
+  const sources = [
+    { dir: BiliLoader.path.builtinPlugins, source: "builtin" },
+    { dir: BiliLoader.path.plugins, source: "user" },
+  ];
+
+  for (const { dir, source } of sources) {
+    if (!dir) continue;
+    for (const pluginPath of getPluginPaths(dir)) {
+      const manifest = getPluginManifest(pluginPath);
+      if (!manifest || !isValidPluginId(manifest.id)) continue;
+
+      if (source === "builtin") {
+        builtinIds.add(manifest.id);
+        plugins[manifest.id] = buildPluginEntry(pluginPath, manifest, "builtin");
+      } else {
+        const entry = buildPluginEntry(pluginPath, manifest, "user");
+        if (builtinIds.has(manifest.id)) {
+          entry.overridesBuiltin = true;
+        }
+        plugins[manifest.id] = entry;
+      }
+    }
+  }
+
+  return plugins;
+}
+
+// 获取所有待加载插件信息（按依赖拓扑排序，排除已禁用插件）
+function getPlugins(disabledSet = new Set()) {
+  const allPlugins = scanAllPlugins();
+  const enabledPlugins = {};
+
+  for (const [id, plugin] of Object.entries(allPlugins)) {
+    if (disabledSet.has(id)) {
+      log("跳过已禁用插件:", plugin.manifest.name || id);
+      continue;
+    }
+    log("发现插件:", plugin.manifest.name || id);
+    enabledPlugins[id] = plugin;
   }
 
   // 按依赖关系排序（拓扑排序）
@@ -90,15 +151,15 @@ function getPlugins() {
   function visit(id) {
     if (visited.has(id)) return;
     visited.add(id);
-    const deps = plugins[id]?.manifest?.dependencies || [];
+    const deps = enabledPlugins[id]?.manifest?.dependencies || [];
     for (const dep of deps) {
-      if (plugins[dep]) visit(dep);
+      if (enabledPlugins[dep]) visit(dep);
       else log(`插件 ${id} 依赖 ${dep} 未找到`);
     }
-    sorted[id] = plugins[id];
+    sorted[id] = enabledPlugins[id];
   }
 
-  for (const id in plugins) visit(id);
+  for (const id in enabledPlugins) visit(id);
   return sorted;
 }
 
@@ -119,7 +180,8 @@ function loadPluginsIfEnabled() {
   }
 
   log("开始加载插件...");
-  const plugins = getPlugins();
+  const disabledSet = new Set(Array.isArray(globalConfig.disabledPlugins) ? globalConfig.disabledPlugins : []);
+  const plugins = getPlugins(disabledSet);
 
   if (Object.keys(plugins).length === 0) {
     log("没有可用插件");
@@ -132,13 +194,25 @@ function loadPluginsIfEnabled() {
     const scripts = plugin.manifest.injects?.documentStart;
     if (!scripts?.length) continue;
     try {
-      const sources = scripts.map(file => fs.readFileSync(path.join(plugin.path.plugin, file), "utf8"));
+      const sources = scripts.map(file => {
+        const safe = resolveSafePluginSubpath(plugin.path.plugin, file);
+        if (!safe) throw new Error(`首屏脚本路径非法: ${file}`);
+        return fs.readFileSync(safe, "utf8");
+      });
       earlyScripts.push({ id, sources });
     } catch (error) {
       log(`插件 ${id} 首屏脚本读取失败: ${error.message}`);
+      BiliLoader.pluginErrors[id] = error.message;
     }
   }
   log(`插件加载完成，共 ${Object.keys(plugins).length} 个插件`);
 }
 
-module.exports = { loadPluginsIfEnabled };
+module.exports = {
+  SOURCE_META_FILE,
+  isValidPluginId,
+  resolveSafePluginSubpath,
+  getPluginManifest,
+  scanAllPlugins,
+  loadPluginsIfEnabled,
+};

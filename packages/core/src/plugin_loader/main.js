@@ -22,6 +22,9 @@ exports.PluginMainLoader = class {
         }
       } catch (e) {
         log.error(`[BiliLoader] 插件 ${pluginId} 主脚本加载失败：`, e);
+        if (BiliLoader.pluginErrors) {
+          BiliLoader.pluginErrors[pluginId] = e.message || String(e);
+        }
       }
     }
   }
