@@ -126,6 +126,8 @@ export class PluginConfigView {
     view.renderSettingsWrapper();
     view._renderPluginSettings();
     view._pluginsView = mountPluginsView(view.plugins_wrapper, { config });
+    const unsubscribe = BiliLoader.api.onPluginsStopped(() => view._pluginsView.refreshPlugins());
+    signal.addEventListener("abort", unsubscribe, { once: true });
     view._aboutSection = createAboutSection(view);
     return view;
   }
@@ -295,6 +297,11 @@ export class PluginConfigView {
 
   _setCatalogVisible() {}
 
+  forPlugin(signal) {
+    // 共用设置面板和目录，控件订阅和分组随各自插件释放。
+    return Object.create(this, { signal: { value: signal } });
+  }
+
   bind(config, key, Control, { restart, ...props } = {}) {
     const control = new Control({
       ...props,
@@ -347,6 +354,11 @@ export class PluginConfigView {
     const index = this.settings_items.findIndex(other => other.order > order);
     if (index < 0) this.settings_items.push(item);
     else this.settings_items.splice(index, 0, item);
+    this.signal.addEventListener("abort", () => {
+      const current = this.settings_items.indexOf(item);
+      if (current >= 0) this.settings_items.splice(current, 1);
+      requestAnimationFrame(this._syncCatalogActive);
+    }, { once: true });
     this._syncCatalogActive();
   }
 }

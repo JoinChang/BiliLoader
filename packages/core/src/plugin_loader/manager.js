@@ -926,19 +926,17 @@ function listPlugins() {
   const pluginErrors = BiliLoader.pluginErrors || {};
 
   const items = [];
-  const seenIds = new Set();
 
   for (const [id, plugin] of Object.entries(scanned)) {
-    seenIds.add(id);
     const loaded = Object.hasOwn(loadedPlugins, id) ? loadedPlugins[id] : null;
     const enabled = !disabledSet.has(id);
     const version = plugin.manifest.version || "0.0.0";
     const loadedVersion = loaded ? loaded.manifest.version || "0.0.0" : null;
     const blocked = plugin.manifestError || errors.get(id);
-    const error = BiliLoader.pendingErrors[id] || blocked || pluginErrors[id] || null;
+    const pendingError = BiliLoader.pendingErrors[id] || null;
     const shouldBeLoaded = globalEnabled && enabled && !blocked;
     const pendingRestart = Boolean(
-      (shouldBeLoaded !== Boolean(loaded) && !(shouldBeLoaded && pluginErrors[id]))
+      pendingError || (shouldBeLoaded !== Boolean(loaded) && !(shouldBeLoaded && pluginErrors[id]))
       || (loaded && (loadedVersion !== version || path.resolve(loaded.path.plugin) !== path.resolve(plugin.path.plugin)))
     );
 
@@ -967,36 +965,42 @@ function listPlugins() {
       blocked: Boolean(blocked),
       loadedVersion,
       pendingRestart,
+      pendingError,
       uninstalled: false,
-      error,
+      error: blocked || pluginErrors[id] || null,
     });
   }
 
-  for (const [id, loaded] of Object.entries(loadedPlugins)) {
-    if (seenIds.has(id)) continue;
+  // 插件目录已删除但数据清理失败时，仍需展示失败原因。
+  const remainingIds = new Set([...Object.keys(loadedPlugins), ...Object.keys(BiliLoader.pendingErrors)]);
+  for (const id of remainingIds) {
+    if (Object.hasOwn(scanned, id)) continue;
+    const loaded = loadedPlugins[id];
+    const manifest = loaded?.manifest;
     items.push({
       id,
-      name: loaded.manifest?.name || id,
-      version: loaded.manifest?.version || "0.0.0",
-      description: loaded.manifest?.description || "",
-      author: normalizeAuthor(loaded.manifest?.author),
-      homepage: typeof loaded.manifest?.homepage === "string" && isSafeExternalUrl(loaded.manifest.homepage)
-        ? loaded.manifest.homepage.trim()
+      name: manifest?.name || id,
+      version: manifest?.version || null,
+      description: manifest?.description || "",
+      author: normalizeAuthor(manifest?.author),
+      homepage: typeof manifest?.homepage === "string" && isSafeExternalUrl(manifest.homepage)
+        ? manifest.homepage.trim()
         : null,
-      repository: normalizeRepository(loaded.manifest?.repository),
+      repository: normalizeRepository(manifest?.repository),
       dependencies: [],
       missingDependencies: [],
       source: "user",
       overridesBuiltin: false,
       installSource: null,
       canCheckUpdate: false,
-      path: loaded.path?.plugin || null,
+      path: loaded?.path.plugin || null,
       enabled: false,
-      loaded: true,
-      loadedVersion: loaded.manifest?.version || "0.0.0",
+      loaded: Boolean(loaded && !pluginErrors[id]),
+      loadedVersion: manifest?.version || null,
       pendingRestart: true,
+      pendingError: BiliLoader.pendingErrors[id] || null,
       uninstalled: true,
-      error: BiliLoader.pendingErrors[id] || pluginErrors[id] || null,
+      error: pluginErrors[id] || null,
     });
   }
 

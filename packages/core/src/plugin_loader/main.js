@@ -1,11 +1,15 @@
-const { app, ipcMain } = require("electron");
+const { app, ipcMain, webContents } = require("electron");
 const log = require("../init/clientLog.js");
-const { assertTrustedMainFrame } = require("../init/security.js");
+const { assertTrustedMainFrame, isTrustedAppUrl } = require("../init/security.js");
 const webRequest = require("../hooks/webRequest.js");
 const { onConfigChange } = require("../init/config.js");
 
 function createContext(pluginId) {
   const cleanups = new Set();
+  let disposed = false;
+  function assertActive() {
+    if (disposed) throw new Error("插件已停止：" + pluginId);
+  }
   const channel = "BiliLoader.plugin." + pluginId;
   const methods = new Map();
   const readConfig = () => BiliLoader.api.readConfig(pluginId);
@@ -18,6 +22,7 @@ function createContext(pluginId) {
       set: (key, value) => BiliLoader.api.patchConfig(pluginId, { [key]: value }),
       patch: changes => BiliLoader.api.patchConfig(pluginId, changes),
       onChange(listener) {
+        assertActive();
         const unsubscribe = onConfigChange(pluginId, listener);
         cleanups.add(unsubscribe);
         return () => {
@@ -28,6 +33,7 @@ function createContext(pluginId) {
     },
     webRequest: {
       addRule(rule) {
+        assertActive();
         const remove = webRequest.addRule(pluginId, rule, ctx.config);
         cleanups.add(remove);
         return () => {
@@ -38,6 +44,7 @@ function createContext(pluginId) {
     },
     ipc: {
       handle(method, handler) {
+        assertActive();
         if (methods.has(method)) throw new Error("重复注册插件方法：" + method);
         if (!methods.size) {
           ipcMain.handle(channel, (event, name, ...args) => {
@@ -51,11 +58,15 @@ function createContext(pluginId) {
         methods.set(method, handler);
       },
     },
-    onDispose(cleanup) { cleanups.add(cleanup); },
+    onDispose(cleanup) {
+      if (disposed) cleanup();
+      else cleanups.add(cleanup);
+    },
   };
   return {
     ctx,
     dispose() {
+      disposed = true;
       for (const cleanup of [...cleanups].reverse()) {
         try { cleanup(); } catch (error) {
           log.error(`[BiliLoader] 清理插件 ${pluginId} 失败`, error);
@@ -97,13 +108,44 @@ exports.PluginMainLoader = class {
       }
     }
     app.once("will-quit", () => {
-      for (const [id, context] of [...this.contexts].reverse()) {
-        try { this._invoke(id, "onDeactivate"); } catch (error) {
-          this._report(id, "onDeactivate", error);
-        }
-        context.dispose();
-      }
+      for (const id of [...this.contexts.keys()].reverse()) this._deactivate(id);
     });
+  }
+
+  _deactivate(id) {
+    try { this._invoke(id, "onDeactivate"); } catch (error) {
+      this._report(id, "onDeactivate", error);
+    }
+    this.contexts.get(id).dispose();
+    this.contexts.delete(id);
+    delete this.pluginExports[id];
+  }
+
+  _activationRejected(id, error) {
+    if (!this.contexts.has(id)) return;
+    this._report(id, "onActivate", error);
+    // 异步激活返回时，依赖它的插件可能已经启动，包括没有主进程入口的中间依赖。
+    const failed = new Set([id]);
+    for (const candidate of BiliLoader.pluginOrder) {
+      const dependency = BiliLoader.plugins[candidate].manifest.dependencies?.find(dep => failed.has(dep));
+      if (!dependency) continue;
+      failed.add(candidate);
+      BiliLoader.pluginErrors[candidate] ||= "依赖加载失败：" + dependency;
+    }
+    const stopped = [...failed].reverse();
+    for (const candidate of stopped) {
+      if (this.contexts.has(candidate)) this._deactivate(candidate);
+    }
+    if (!app.isReady()) return;
+    for (const wc of webContents.getAllWebContents()) {
+      try {
+        if (!wc.isDestroyed() && isTrustedAppUrl(wc.mainFrame.url)) {
+          wc.send("BiliLoader.pluginsStopped", stopped);
+        }
+      } catch (error) {
+        log.warn("[BiliLoader] 通知窗口停止插件失败", error);
+      }
+    }
   }
 
   _report(id, hook, error) {
@@ -115,7 +157,12 @@ exports.PluginMainLoader = class {
     const plugin = this.pluginExports[id];
     const result = plugin[hook]?.(...args, this.contexts.get(id).ctx);
     // 窗口构造和客户端启动均为同步入口，不能等待插件的后台工作。
-    if (result?.then) Promise.resolve(result).catch(error => this._report(id, hook, error));
+    if (result?.then) {
+      Promise.resolve(result).catch(error => {
+        if (hook === "onActivate") this._activationRejected(id, error);
+        else this._report(id, hook, error);
+      });
+    }
   }
 
   _callPluginHook(hook, target) {

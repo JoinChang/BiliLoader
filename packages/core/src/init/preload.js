@@ -34,6 +34,18 @@ if (!coreSnapshot || typeof coreSnapshot !== "object") {
 }
 
 const { hiddenMethods, ...snapshot } = coreSnapshot;
+// 插件在获取窗口快照之后、渲染入口订阅之前也可能异步激活失败。
+const stoppedPlugins = new Set();
+const stoppedListeners = new Set();
+ipcRenderer.on("BiliLoader.pluginsStopped", (_event, ids) => {
+  for (const id of ids) stoppedPlugins.add(id);
+  for (const listener of stoppedListeners) {
+    try { listener(ids); } catch (error) {
+      console.error("[BiliLoader] 插件停止回调执行失败", error);
+    }
+  }
+});
+
 Object.defineProperty(globalThis, "BiliLoader", {
   value: {
     ...snapshot,
@@ -54,6 +66,11 @@ Object.defineProperty(globalThis, "BiliLoader", {
       checkPluginUpdate: (...args) => invokeAPI("checkPluginUpdate", args),
       fetchPluginRegistry: (...args) => invokeAPI("fetchPluginRegistry", args),
       openPluginFolder: (...args) => invokeAPI("openPluginFolder", args),
+      onPluginsStopped(listener) {
+        if (stoppedPlugins.size) listener([...stoppedPlugins]);
+        stoppedListeners.add(listener);
+        return () => stoppedListeners.delete(listener);
+      },
       onConfigChanged: (listener) => {
         if (typeof listener !== "function") return () => {};
         configChangedListeners.add(listener);

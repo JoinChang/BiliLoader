@@ -14,11 +14,11 @@ async function injectWorldScripts(entries) {
   const activePluginIds = new Set();
   for (const { id, sources, config } of entries) {
     if (!id || !Array.isArray(sources) || sources.length === 0) continue;
-    activePluginIds.add(id);
     const init = `window.__bililoader_pluginConfig__ ??= {};
       window.__bililoader_pluginConfig__[${JSON.stringify(id)}] = ${JSON.stringify(config)};`;
     try {
       await webFrame.executeJavaScriptInIsolatedWorld(0, [{ code: [init, ...sources].join("\n;\n") }]);
+      activePluginIds.add(id);
     } catch (error) {
       console.error(`[BiliLoader] 插件 ${id} 页面脚本执行失败`, error);
     }

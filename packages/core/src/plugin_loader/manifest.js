@@ -194,6 +194,8 @@ function pendingChanges() {
 // 扫描所有已安装插件（profile 用户插件优先于内置插件）
 function scanAllPlugins(includePending = true) {
   const pending = includePending ? pendingChanges() : new Map();
+  // 启动时未能应用的变更留待重试，管理页和更新检查以实际安装目录为准。
+  for (const id of Object.keys(BiliLoader.pendingErrors)) pending.delete(id);
   const plugins = Object.create(null);
   const builtinIds = new Set();
 
@@ -271,6 +273,13 @@ function resolveDependencies(plugins, disabled) {
 const earlyScripts = [];
 const pageScriptEntries = [];
 
+function canInjectWebScripts(id) {
+  const plugin = BiliLoader.plugins[id];
+  return !BiliLoader.pluginErrors[id]
+    && plugin.manifest.frames !== "main"
+    && plugin.path.injects.pageScripts.length > 0;
+}
+
 ipcMain.on("BiliLoader.documentStart", event => {
   if (!isTrustedMainFrame(event)) {
     event.returnValue = [];
@@ -288,7 +297,7 @@ ipcMain.on("BiliLoader.getPageScripts", event => {
     return;
   }
   event.returnValue = pageScriptEntries.filter(({ id }) =>
-    !BiliLoader.pluginErrors[id] && (client || BiliLoader.plugins[id].manifest.frames !== "main")
+    client ? !BiliLoader.pluginErrors[id] : canInjectWebScripts(id)
   ).map(script => ({
     ...script, config: BiliLoader.api.readConfig(script.id),
   }));
@@ -333,6 +342,7 @@ module.exports = {
   SOURCE_META_FILE,
   isValidPluginId,
   readPluginFiles,
+  canInjectWebScripts,
   resolveDependencies,
   pendingChanges,
   resolveSafePluginSubpath,

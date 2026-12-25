@@ -536,7 +536,7 @@ export function mountPluginsView(container, { config }) {
     if (filter === "user") return plugin.source === "user" && !plugin.uninstalled;
     if (filter === "builtin") return plugin.source === "builtin";
     if (filter === "updatable") return Boolean(state.updates[plugin.id]?.hasUpdate) && !plugin.uninstalled;
-    if (filter === "issue") return Boolean(plugin.error || plugin.missingDependencies?.length > 0);
+    if (filter === "issue") return Boolean(plugin.pendingError || plugin.error || plugin.missingDependencies?.length > 0);
     return true;
   }
 
@@ -643,10 +643,11 @@ export function mountPluginsView(container, { config }) {
       h("div", { class: "bl-plugin-card-body" }, [
         h("div", { class: "bl-plugin-title-row" }, [
           h("span", { class: "bl-plugin-name text1" }, plugin.name),
-          h("span", { class: "bl-plugin-version text3" }, `v${String(plugin.version || "0.0.0").replace(/^v/i, "")}`),
-          h("span", { class: "bl-plugin-tag" }, formatSourceBadge(plugin)),
-          plugin.uninstalled && h("span", { class: "bl-plugin-tag is-warn" }, "已卸载 · 重启生效"),
-          !plugin.uninstalled && plugin.pendingRestart && h("span", { class: "bl-plugin-tag is-warn" }, "重启生效"),
+          plugin.version && h("span", { class: "bl-plugin-version text3" }, `v${String(plugin.version).replace(/^v/i, "")}`),
+          plugin.path && h("span", { class: "bl-plugin-tag" }, formatSourceBadge(plugin)),
+          plugin.pendingError && h("span", { class: "bl-plugin-tag is-error" }, "变更失败"),
+          !plugin.pendingError && plugin.pendingRestart && h("span", { class: "bl-plugin-tag is-warn" },
+            plugin.uninstalled ? "已卸载 · 重启生效" : "重启生效"),
           plugin.error && h("span", { class: "bl-plugin-tag is-error" }, plugin.blocked ? "无法启用" : "加载失败"),
         ]),
         plugin.description && h("p", { class: "bl-plugin-desc text2" }, plugin.description),
@@ -660,6 +661,8 @@ export function mountPluginsView(container, { config }) {
         ]),
         !plugin.error && plugin.missingDependencies?.length > 0 && h("p", { class: "bl-plugin-notice is-warn" },
           `缺少或已禁用依赖：${plugin.missingDependencies.join("、")}`),
+        plugin.pendingError && h("p", { class: "bl-plugin-notice is-error" },
+          `${plugin.pendingError}。下次启动时将重试。`),
         plugin.error && h("p", { class: "bl-plugin-notice is-error" },
           `加载错误：${plugin.error}`),
         updateInfo?.error && h("p", { class: "bl-plugin-notice is-warn" },
@@ -1070,6 +1073,7 @@ export function mountPluginsView(container, { config }) {
       refreshPlugins();
       return () => {
         const hasPendingRestart = state.plugins.some((plugin) => plugin.pendingRestart);
+        const hasPendingError = state.plugins.some((plugin) => plugin.pendingError);
         const hasUpdatable = state.plugins.some((plugin) => plugin.canCheckUpdate);
         const installedCount = state.plugins.filter((plugin) => !plugin.uninstalled).length;
 
@@ -1137,7 +1141,7 @@ export function mountPluginsView(container, { config }) {
           hasPendingRestart && h("div", { class: "bl-plugin-banner is-restart" }, [
             h("div", { class: "bl-plugin-banner-main" }, [
               renderInfoIcon(),
-              h("span", { class: "text1" }, "插件变更需重启客户端后生效"),
+              h("span", { class: "text1" }, hasPendingError ? "部分插件变更失败，重启客户端可重试" : "插件变更需重启客户端后生效"),
             ]),
             h(VButton, {
               text: "立即重启",

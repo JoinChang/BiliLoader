@@ -6,20 +6,22 @@ const defaults = require("./defaults.json");
 
 const electron = require("electron");
 const { isTrustedAppUrl, isBilibiliWebUrl } = require("./security.js");
+const { canInjectWebScripts } = require("../plugin_loader/manifest.js");
 
 const listeners = new Map();
 
 function broadcastConfig(pluginId, config) {
   if (!electron.app.isReady()) return;
+  const sendToWeb = pluginId && canInjectWebScripts(pluginId);
   for (const wc of electron.webContents.getAllWebContents()) {
     if (wc.isDestroyed()) continue;
     try {
       const main = wc.mainFrame;
       const url = main?.url || wc.getURL();
-      if (isTrustedAppUrl(url) || (pluginId && isBilibiliWebUrl(url))) {
+      if (isTrustedAppUrl(url) || (sendToWeb && isBilibiliWebUrl(url))) {
         wc.send("BiliLoader.configChanged", pluginId, config);
       }
-      if (!pluginId || BiliLoader.plugins[pluginId].manifest.frames === "main") continue;
+      if (!sendToWeb) continue;
       for (const frame of main?.framesInSubtree || []) {
         if (frame !== main && isBilibiliWebUrl(frame.url)) {
           frame.send("BiliLoader.configChanged", pluginId, config);
