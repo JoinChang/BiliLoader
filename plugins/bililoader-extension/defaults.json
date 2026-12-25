@@ -1,0 +1,22 @@
+{
+  "fall-asleep-time": 900000,
+  "filter-ad": false,
+  "filter-rocket-ad": false,
+  "filter-player-ad": false,
+  "bv2av": false,
+  "stealth-live": false,
+  "hide-sidebar-pages": [],
+  "hide-sidebar-buttons": [],
+  "hide-home-tabs": [],
+  "clean-share-url": false,
+  "filter-title": [],
+  "filter-title-regex": false,
+  "filter-reason": [],
+  "filter-reason-regex": false,
+  "filter-uid": [],
+  "filter-upname": [],
+  "filter-upname-regex": false,
+  "custom-cdn-live": "",
+  "custom-cdn-video": "",
+  "custom-cdn-video-force": false
+}

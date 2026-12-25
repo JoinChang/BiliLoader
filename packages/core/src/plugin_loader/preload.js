@@ -3,15 +3,39 @@ const { contextBridge, ipcRenderer, webFrame } = require("electron");
 module.exports = async (runPluginPreloadScript) => {
   const preloadErrors = {};
 
-  for (const [pluginId, plugin] of Object.entries(BiliLoader.plugins)) {
-    // 插件 preload（受限环境：只能访问 contextBridge/webFrame/ipcRenderer/BiliLoader）
+  for (const pluginId of BiliLoader.pluginOrder) {
+    const plugin = BiliLoader.plugins[pluginId];
+    if (BiliLoader.pluginErrors[pluginId]) continue;
+    const failed = plugin.manifest.dependencies?.find(id => preloadErrors[id]);
+    if (failed) {
+      preloadErrors[pluginId] = { message: "依赖预加载失败：" + failed };
+      continue;
+    }
     const preloadPath = plugin.path?.injects?.preload;
     if (preloadPath) {
       try {
-        const response = await fetch(`local:///${preloadPath}`);
+        const response = await fetch(`bililoader:///${preloadPath}`);
         if (!response.ok) throw new Error(`加载插件 preload 失败: HTTP ${response.status}`);
         const code = await response.text();
-        runPluginPreloadScript(code);
+        await runPluginPreloadScript(code, {
+          pluginId,
+          manifest: plugin.manifest,
+          ipc: {
+            invoke: (method, ...args) => ipcRenderer.invoke("BiliLoader.plugin." + pluginId, method, ...args),
+          },
+          config: {
+            get: key => ipcRenderer.sendSync("BiliLoader.readPluginConfig", pluginId)[key],
+            set: (key, value) => BiliLoader.api.patchConfig(pluginId, { [key]: value }),
+            patch: changes => BiliLoader.api.patchConfig(pluginId, changes),
+            onChange(listener) {
+              const receive = (_event, id, config) => {
+                if (id === pluginId) listener(config);
+              };
+              ipcRenderer.on("BiliLoader.configChanged", receive);
+              return () => ipcRenderer.removeListener("BiliLoader.configChanged", receive);
+            },
+          },
+        });
       } catch (e) {
         preloadErrors[pluginId] = { message: e.message || "Unknown error", stack: e.stack || "" };
       }
@@ -22,7 +46,7 @@ module.exports = async (runPluginPreloadScript) => {
   const pageScripts = ipcRenderer.sendSync("BiliLoader.getPageScripts");
   if (Array.isArray(pageScripts)) {
     for (const { id, sources, config } of pageScripts) {
-      if (!id || !Array.isArray(sources) || sources.length === 0) continue;
+      if (!id || preloadErrors[id] || !Array.isArray(sources) || sources.length === 0) continue;
       try {
         const configCode = `window.__bililoader_pluginConfig__=window.__bililoader_pluginConfig__||{};window.__bililoader_pluginConfig__[${JSON.stringify(id)}]=${JSON.stringify(config)};`;
         await webFrame.executeJavaScriptInIsolatedWorld(0, [

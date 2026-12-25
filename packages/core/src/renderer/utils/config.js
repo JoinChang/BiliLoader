@@ -4,50 +4,54 @@ export class ConfigManager {
     this.defaults = defaults;
     this.config = { ...defaults };
     this.loaded = false;
-    this._listeners = [];
+    this._listeners = new Set();
+    this._revision = 0;
   }
 
   async load() {
+    this._unsubscribe ??= BiliLoader.api.onConfigChanged((id, config) => {
+      if (id === (this.pluginId || "")) this.applyRemoteConfig(config);
+    });
+    const revision = this._revision;
     try {
-      const remoteConfig = await BiliLoader.api.readConfig(this.pluginId);
-      if (remoteConfig) {
-        this.config = { ...this.defaults, ...remoteConfig };
-      } else {
-        this.config = { ...this.defaults };
-      }
-      this.loaded = true;
-      this._syncToPageWorld();
-    } catch (e) {
-      this.config = { ...this.defaults };
+      const config = await BiliLoader.api.readConfig(this.pluginId);
+      if (revision === this._revision) this.applyRemoteConfig(config);
+    } catch (error) {
+      this.dispose();
+      throw error;
     }
+  }
+
+  dispose() {
+    this._unsubscribe?.();
+    this._unsubscribe = null;
+    this._listeners.clear();
+    this.loaded = false;
+    this._revision++;
   }
 
   get(key) {
-    if (!this.loaded) {
-      throw new Error("配置尚未加载");
-    }
+    if (!this.loaded) throw new Error("配置尚未加载");
     return this.config[key];
   }
 
-  async set(key, value, options = {}) {
-    if (!this.loaded) {
-      throw new Error("配置尚未加载");
-    }
-    const oldValue = this.config[key];
-    this.config[key] = value;
-    const result = await BiliLoader.api.writeConfig(this.pluginId, this.config);
-    if (result) {
-      this._syncToPageWorld();
-      this._listeners.forEach(fn => fn(key, value));
-    } else {
-      this.config[key] = oldValue; // 回滚
-      const { ConfirmDialog } = await import("../components/index.js");
-      new ConfirmDialog({
-        title: "错误",
-        content: "设置保存失败，请检查是否有权限修改配置文件",
-      }).show();
+  set(key, value, options) {
+    return this.patch({ [key]: value }, options);
+  }
+
+  async patch(changes, options = {}) {
+    if (!this.loaded) throw new Error("配置尚未加载");
+    const revision = this._revision;
+    let saved;
+    try {
+      saved = await BiliLoader.api.patchConfig(this.pluginId, changes);
+    } catch (error) {
+      console.error("[BiliLoader] 保存配置失败", error);
+      window.BiliComponents?.Toast.show({ content: "设置保存失败，请检查配置文件及写入权限" });
       return false;
     }
+    // 广播可能比 invoke 的响应更早到达。
+    if (revision === this._revision) this.applyRemoteConfig(saved);
     if (options.restart) {
       const { ConfirmDialog } = await import("../components/index.js");
       await new ConfirmDialog({
@@ -58,7 +62,7 @@ export class ConfigManager {
         onConfirm: () => BiliLoader.api.relaunch(),
       }).show();
     }
-    return result;
+    return true;
   }
 
   _syncToPageWorld() {
@@ -68,17 +72,29 @@ export class ConfigManager {
   }
 
   applyRemoteConfig(remoteConfig) {
-    if (!remoteConfig || typeof remoteConfig !== "object") return;
+    const previous = this.config;
+    const notify = this.loaded;
     this.config = { ...this.defaults, ...remoteConfig };
     this.loaded = true;
+    this._revision++;
     this._syncToPageWorld();
+    if (!notify) return;
+    for (const key of new Set([...Object.keys(previous), ...Object.keys(this.config)])) {
+      const value = this.config[key];
+      if (JSON.stringify(previous[key]) === JSON.stringify(value)) continue;
+      for (const listener of this._listeners) {
+        try {
+          listener(key, value);
+        } catch (error) {
+          console.error("[BiliLoader] 配置监听器执行失败", error);
+        }
+      }
+    }
   }
 
   onChange(listener) {
-    this._listeners.push(listener);
-    return () => {
-      this._listeners = this._listeners.filter(fn => fn !== listener);
-    };
+    this._listeners.add(listener);
+    return () => this._listeners.delete(listener);
   }
 }
 

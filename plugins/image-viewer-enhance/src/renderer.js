@@ -266,7 +266,7 @@ function createViewer(picture) {
   return { picture, dispose };
 }
 
-function bindGallery(screen) {
+function bindGallery(screen, onDispose) {
   const gallery = screen.parentElement;
   let viewer;
   function sync() {
@@ -281,20 +281,25 @@ function bindGallery(screen) {
   observer.observe(screen, { childList: true });
   observer.observe(gallery, { attributes: true, attributeFilter: ["style"] });
   sync();
+  onDispose(() => {
+    observer.disconnect();
+    viewer?.dispose();
+  });
 }
 
-export function onReady() {
+export function onReady({ onDispose }) {
   installStyles();
   const screen = document.querySelector(SCREEN);
   if (screen) {
-    bindGallery(screen);
+    bindGallery(screen, onDispose);
   } else {
     const observer = new MutationObserver(() => {
       const screen = document.querySelector(SCREEN);
       if (!screen) return;
       observer.disconnect();
-      bindGallery(screen);
+      bindGallery(screen, onDispose);
     });
     observer.observe(document.body, { childList: true, subtree: true });
+    onDispose(() => observer.disconnect());
   }
 }

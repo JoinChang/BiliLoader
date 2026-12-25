@@ -4,29 +4,6 @@ import { showAdvancedFilterDialog } from './modules/feed-filter/dialog.js';
 import { installContextMenu } from './modules/feed-filter/menu.js';
 import { getCdnNodes, filterNodesByType, findRegionOf } from './modules/custom-cdn/nodes.js';
 
-export const configDefaults = {
-  "fall-asleep-time": 900000,
-  "filter-ad": false,
-  "filter-rocket-ad": false,
-  "filter-player-ad": false,
-  "bv2av": false,
-  "stealth-live": false,
-  "hide-sidebar-pages": [],
-  "hide-sidebar-buttons": [],
-  "hide-home-tabs": [],
-  "clean-share-url": false,
-  "filter-title": [],
-  "filter-title-regex": false,
-  "filter-reason": [],
-  "filter-reason-regex": false,
-  "filter-uid": [],
-  "filter-upname": [],
-  "filter-upname-regex": false,
-  "custom-cdn-live": "",
-  "custom-cdn-video": "",
-  "custom-cdn-video-force": false,
-};
-
 const REFRESH_ICON = '<title>刷新节点列表</title><path fill="currentColor" d="M17.65 6.35A7.96 7.96 0 0 0 12 4a8 8 0 1 0 7.75 10h-2.08A6 6 0 1 1 12 6c1.66 0 3.14.69 4.22 1.78L13 11h7V4l-2.35 2.35z"/>';
 
 // CDN 线路选择
@@ -71,11 +48,11 @@ function createCdnLineSelects({ label, tooltipText, allNodes, type, configKey, o
       if (region === "__custom__") return;
       if (!region) {
         nodeSelect.setOptions(DEFAULT_NODE_OPTIONS, "");
-        await config.set(configKey, "");
+        if (!await config.set(configKey, "")) applyNodesFromConfig();
       } else {
         const options = nodeOptionsOf(region);
         nodeSelect.setOptions(options, options[0].value);
-        await config.set(configKey, options[0].value);
+        if (!await config.set(configKey, options[0].value)) applyNodesFromConfig();
       }
     },
     margin: { marginTop: Margin.NONE },
@@ -83,10 +60,14 @@ function createCdnLineSelects({ label, tooltipText, allNodes, type, configKey, o
 
   const applyNodes = (newAllNodes) => {
     state.nodes = filterNodesByType(newAllNodes, type);
+    applyNodesFromConfig();
+  };
+
+  function applyNodesFromConfig() {
     const v = view();
     regionSelect.setOptions(v.regionOptions, v.regionValue);
     nodeSelect.setOptions(v.nodeOptions, v.current);
-  };
+  }
 
   return {
     components: [
@@ -113,6 +94,7 @@ function createCdnLineSelects({ label, tooltipText, allNodes, type, configKey, o
       }),
     ],
     applyNodes,
+    applyNodesFromConfig,
   };
 }
 
@@ -173,47 +155,28 @@ export const onReady = (ctx) => {
   assets = ctx.assets;
 };
 
-let _activeObservers = [];
-
-function trackObserver(observer) {
-  _activeObservers.push(observer);
-  return observer;
-}
-
-function cleanupObservers() {
-  _activeObservers.forEach(o => o.disconnect());
-  _activeObservers = [];
-}
-
-// 页面加载时触发
-export const onPageLoaded = async (url) => {
+export const onPageLoaded = (url, { onDispose }) => {
   if (url.includes("#/page/home/recommends")) {
-    installContextMenu(config);
+    onDispose(installContextMenu(config));
   }
 
   if (url.includes("/player.html")) {
-    if (config.get("clean-share-url")) {
-      hookShareCleanup();
-    }
-
+    if (config.get("clean-share-url")) hookShareCleanup();
     if (config.get("bv2av")) {
-      const observer = trackObserver(new MutationObserver(showAvNumbers));
+      const observer = new MutationObserver(showAvNumbers);
       observer.observe(document.body, { childList: true, characterData: true, subtree: true });
+      onDispose(() => observer.disconnect());
       showAvNumbers();
     }
   }
 };
 
-// 页面卸载时触发
-export const onPageUnloaded = () => {
-  cleanupObservers();
-};
-
 // 设置页面加载时触发
-export const onSettingsPageLoaded = async (view) => {
+export const onSettingsPageLoaded = async (view, { signal, onDispose }) => {
   const { getSidebarPages, getSidebarButtons, HOME_TABS, apply } = window.__bililoader_visibility;
   const rocketSvg = await assets.text("rocket.svg");
   const cdnNodes = await getCdnNodes(assets);
+  if (signal.aborted) return;
   const { Button, Checkbox, CheckboxGroup, Select, FlexRow, Margin, Tooltip, Toast } = window.BiliComponents;
 
   // 视频与直播共用同一份节点数据
@@ -236,6 +199,12 @@ export const onSettingsPageLoaded = async (view) => {
     configKey: "custom-cdn-live",
     onRefresh: () => cdnRefresh.run(),
   });
+
+  onDispose(config.onChange(key => {
+    if (key.startsWith("hide-")) apply();
+    if (key === "custom-cdn-video") videoCdn.applyNodesFromConfig();
+    if (key === "custom-cdn-live") liveCdn.applyNodesFromConfig();
+  }));
 
   let cdnRefreshing = false;
   cdnRefresh.run = async () => {
@@ -261,9 +230,9 @@ export const onSettingsPageLoaded = async (view) => {
     name: "通用",
     className: "bl-general-item",
     children: [
-      new Select({
+      view.bind(config, "fall-asleep-time", Select, {
         label: "客户端自动休眠时间",
-        defaultValue: config.get("fall-asleep-time"),
+        restart: true,
         options: [
           { label: "15 分钟（默认）", value: 900000 },
           { label: "30 分钟", value: 1800000 },
@@ -271,7 +240,6 @@ export const onSettingsPageLoaded = async (view) => {
           { label: "3 小时", value: 10800000 },
           { label: "永不", value: 0 },
         ],
-        onChange: (value) => config.set("fall-asleep-time", value, { restart: true }),
         margin: { marginTop: Margin.MD },
       }),
     ],
@@ -281,31 +249,18 @@ export const onSettingsPageLoaded = async (view) => {
     name: "首页",
     className: "bl-home-item",
     children: [
-      new CheckboxGroup({
+      view.bind(config, "hide-home-tabs", CheckboxGroup, {
         label: "隐藏首页标签",
-        defaultValue: config.get("hide-home-tabs") || [],
         options: HOME_TABS,
-        onChange: async (value) => {
-          await config.set("hide-home-tabs", value);
-          apply();
-        },
       }),
-      new Checkbox({
+      view.bind(config, "filter-ad", Checkbox, {
         label: "过滤广告",
-        defaultValue: config.get("filter-ad"),
-        onChange: async (value) => {
-          await config.set("filter-ad", value);
-        },
         margin: { marginTop: Margin.MD },
       }),
       new FlexRow({
         children: [
-          new Checkbox({
+          view.bind(config, "filter-rocket-ad", Checkbox, {
             label: "过滤推广视频",
-            defaultValue: config.get("filter-rocket-ad"),
-            onChange: async (value) => {
-              await config.set("filter-rocket-ad", value);
-            },
           }),
           Vue.h("svg", {
             viewBox: "0 0 18 18",
@@ -331,23 +286,13 @@ export const onSettingsPageLoaded = async (view) => {
     name: "侧边栏",
     className: "bl-sidebar-item",
     children: [
-      new CheckboxGroup({
+      view.bind(config, "hide-sidebar-pages", CheckboxGroup, {
         label: "隐藏导航页面",
-        defaultValue: config.get("hide-sidebar-pages") || [],
         options: getSidebarPages(),
-        onChange: async (value) => {
-          await config.set("hide-sidebar-pages", value);
-          apply();
-        },
       }),
-      new CheckboxGroup({
+      view.bind(config, "hide-sidebar-buttons", CheckboxGroup, {
         label: "隐藏快捷按钮",
-        defaultValue: config.get("hide-sidebar-buttons") || [],
         options: getSidebarButtons(),
-        onChange: async (value) => {
-          await config.set("hide-sidebar-buttons", value);
-          apply();
-        },
       }),
     ]
   });
@@ -356,35 +301,23 @@ export const onSettingsPageLoaded = async (view) => {
     name: "视频",
     className: "bl-video-item",
     children: [
-      new Checkbox({
+      view.bind(config, "bv2av", Checkbox, {
         label: "显示 AV 号",
-        defaultValue: config.get("bv2av"),
-        onChange: async (value) => {
-          await config.set("bv2av", value);
-        },
         margin: { marginTop: Margin.MD },
       }),
-      new Checkbox({
+      view.bind(config, "clean-share-url", Checkbox, {
         label: "去除分享链接跟踪参数",
-        defaultValue: config.get("clean-share-url"),
-        onChange: async (value) => {
-          await config.set("clean-share-url", value);
-        },
         margin: { marginTop: Margin.XS },
       }),
-      new Checkbox({
+      view.bind(config, "filter-player-ad", Checkbox, {
         label: "过滤播放器右侧广告",
-        defaultValue: config.get("filter-player-ad"),
-        onChange: (value) => config.set("filter-player-ad", value),
         margin: { marginTop: Margin.XS },
       }),
       ...videoCdn.components,
       new FlexRow({
         children: [
-          new Checkbox({
+          view.bind(config, "custom-cdn-video-force", Checkbox, {
             label: "强制视频线路",
-            defaultValue: config.get("custom-cdn-video-force"),
-            onChange: (value) => config.set("custom-cdn-video-force", value),
           }),
           new Tooltip({
             text: "默认在选中节点没有该视频时会自动回退到其它节点。开启后强制只用选中线路，若该节点没有此视频将无法播放。",
@@ -402,10 +335,8 @@ export const onSettingsPageLoaded = async (view) => {
     children: [
       new FlexRow({
         children: [
-          new Checkbox({
+          view.bind(config, "stealth-live", Checkbox, {
             label: "隐身进入直播间",
-            defaultValue: config.get("stealth-live"),
-            onChange: (value) => config.set("stealth-live", value),
           }),
           new Tooltip({
             text: "启用后进入直播间将不再上报入场事件，且不会在房间观众中显示。",

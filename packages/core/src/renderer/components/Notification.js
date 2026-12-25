@@ -16,7 +16,7 @@ export class Notification {
         duration = 5000,
         onClose = () => {},
     }) {
-        this._wrapper = document.body;
+        this._wrapper = document.createElement("div");
         this._props = {
             position,
             duration,
@@ -47,10 +47,12 @@ export class Notification {
 
     async show() {
         await waitForVueAppContext();
+        document.body.appendChild(this._wrapper);
         this.render();
     }
 
     hide() {
         Vue.render(null, this._wrapper);
+        this._wrapper.remove();
     }
 }

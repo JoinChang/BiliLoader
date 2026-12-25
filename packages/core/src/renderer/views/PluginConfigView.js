@@ -2,12 +2,8 @@ import {
   BaseComponent, Checkbox, Margin, Tabs, Title
 } from "../components/index.js";
 import { ConfigManager } from "../utils/config.js";
-import { getDefaultUpdateChannel } from "../utils/updater.js";
 import { createAboutSection } from "./AboutSection.js";
 import { mountPluginsView } from "./PluginsView.js";
-
-let unsubscribeGlobalConfig = null;
-let cleanupCatalog = null;
 
 const CATALOG_MIN_WIDTH = 860;
 
@@ -21,6 +17,7 @@ const PluginConfigPanel = {
     return () => h(Fragment, null, [
       ...props.items.map((item, index) => {
         return h("div", {
+          key: item.id,
           class: "settings_content--item",
           "data-bl-section-index": index,
         }, [
@@ -51,7 +48,7 @@ const SettingsCatalogPanel = {
     const { h, Fragment } = Vue;
     return () => h(Fragment, null, props.items.map((item, index) =>
       h("button", {
-        key: `${index}-${item.name}`,
+        key: item.id,
         type: "button",
         class: [
           "settings_catalog--item",
@@ -67,7 +64,8 @@ const SettingsCatalogPanel = {
 };
 
 export class PluginConfigView {
-  constructor(config) {
+  constructor(config, signal) {
+    this.signal = signal;
     this.config = config;
     this.settings_wrapper = null;
     this.plugins_wrapper = null;
@@ -83,47 +81,44 @@ export class PluginConfigView {
     this._aboutSection = null;
   }
 
-  static async createInstance() {
-    const config = new ConfigManager("", {
-      enabled: true,
-      blockAppUpdate: true,
-      enableMcpServer: false,
-      mcpDebugPort: 9222,
-      updateChannel: getDefaultUpdateChannel(),
-      disabledPlugins: [],
-      pluginRegistries: [],
-    });
+  static async createInstance(signal) {
+    const config = new ConfigManager("");
     await config.load();
+    if (signal.aborted) {
+      config.dispose();
+      return null;
+    }
+    signal.addEventListener("abort", () => config.dispose(), { once: true });
 
     // 路由先完成，首次打开设置页时客户端可能还在加载组件。
     const page = await new Promise(resolve => {
       const observer = new MutationObserver(check);
       function check() {
         const settings = document.querySelector(".app_settings");
-        const active = location.hash.startsWith("#/page/settings");
+        const active = !signal.aborted && location.hash.startsWith("#/page/settings");
         if (active && (!settings?.querySelector(".header_slot .vui_tabs--nav-item")
           || !settings.querySelector(".settings_content--wrapper"))) return;
         observer.disconnect();
-        navigation.removeEventListener("navigatesuccess", check);
+        signal.removeEventListener("abort", check);
         resolve(active ? settings : null);
       }
       observer.observe(document.body, { childList: true, subtree: true });
-      navigation.addEventListener("navigatesuccess", check);
+      signal.addEventListener("abort", check);
       check();
     });
-    if (!page || page.querySelector('[data-bl-tab="BiliLoader"]')) return null;
+    if (signal.aborted || !page || page.querySelector('[data-bl-tab="BiliLoader"]')) {
+      config.dispose();
+      return null;
+    }
 
     const header = page.querySelector(".header_slot > div");
     const original = page.querySelector(".settings_content--wrapper");
-    const view = new PluginConfigView(config);
-    unsubscribeGlobalConfig?.();
-    unsubscribeGlobalConfig = BiliLoader.api.onConfigChanged?.((changedId, nextConfig) => {
-      if (changedId !== "") return;
-      config.applyRemoteConfig(nextConfig);
+    const view = new PluginConfigView(config, signal);
+    config.onChange(() => {
       view._pluginsView?.syncConfig();
       view._pluginsView?.refreshPlugins();
       view._aboutSection?.syncConfig();
-    }) || null;
+    });
     view.injectStyle();
     view.initializeSettingsWrapper(original);
     view.initializeCatalog(original);
@@ -136,7 +131,7 @@ export class PluginConfigView {
   }
 
   injectStyle() {
-    const href = "local://root/src/renderer/assets/styles.css";
+    const href = "bililoader://root/src/renderer/assets/styles.css";
     if (document.head.querySelector(`link[href="${href}"]`)) return;
     const style = document.createElement("link");
     style.rel = "stylesheet";
@@ -167,6 +162,19 @@ export class PluginConfigView {
       },
     }).renderVNode();
     vnode.appContext = app.__vue_app__._context;
+    const originalTabs = [...header.childNodes];
+    const display = original.style.display;
+    this.signal.addEventListener("abort", () => {
+      Vue.render(null, header);
+      if (!header.childNodes.length) header.append(...originalTabs);
+      original.style.display = display;
+      delete original.dataset.blTab;
+      scroller.classList.remove("bl-settings-active");
+      for (const wrapper of [this.settings_wrapper, this.plugins_wrapper]) {
+        Vue.render(null, wrapper);
+        wrapper.remove();
+      }
+    }, { once: true });
     header.replaceChildren();
     Vue.render(vnode, header);
   }
@@ -178,9 +186,6 @@ export class PluginConfigView {
   }
 
   initializeCatalog(original) {
-    cleanupCatalog?.();
-    cleanupCatalog = null;
-
     const scroller = original.parentElement;
     const host = scroller?.parentElement;
     if (!scroller || !host) return;
@@ -279,43 +284,46 @@ export class PluginConfigView {
       syncActiveFromScroll();
     };
 
-    cleanupCatalog = () => {
+    this.signal.addEventListener("abort", () => {
       clearTimeout(lockTimer);
       scroller.removeEventListener("scroll", onScroll);
       resizeObserver.disconnect();
       render(null, nav);
       nav.remove();
-    };
+    }, { once: true });
   }
 
   _setCatalogVisible() {}
 
+  bind(config, key, Control, { restart, ...props } = {}) {
+    const control = new Control({
+      ...props,
+      defaultValue: config.get(key),
+      onChange: value => config.set(key, value, { restart }),
+    });
+    const unsubscribe = config.onChange((changed, value) => {
+      if (changed === key) control.setValue(value);
+    });
+    this.signal.addEventListener("abort", unsubscribe, { once: true });
+    return control;
+  }
+
   _renderPluginSettings() {
     this.createSettingsItem({
+      id: "bililoader",
       name: "BiliLoader",
-      className: "bl-plugin-item",
       children: [
-        new Checkbox({
-          label: "启用插件",
-          defaultValue: this.config.get("enabled"),
-          onChange: (value) => this.config.set("enabled", value, { restart: true }),
-          margin: { marginTop: Margin.MD },
+        this.bind(this.config, "enabled", Checkbox, {
+          label: "启用插件", restart: true, margin: { marginTop: Margin.MD },
         }),
-        new Checkbox({
-          label: "禁用客户端自动更新",
-          defaultValue: this.config.get("blockAppUpdate"),
-          onChange: (value) => this.config.set("blockAppUpdate", value, { restart: true }),
-          margin: { marginTop: Margin.XS },
+        this.bind(this.config, "blockAppUpdate", Checkbox, {
+          label: "禁用客户端自动更新", restart: true, margin: { marginTop: Margin.XS },
         }),
-        new Checkbox({
-          label: "启用 MCP 调试服务器",
-          defaultValue: this.config.get("enableMcpServer"),
-          onChange: (value) => this.config.set("enableMcpServer", value, { restart: true }),
-          margin: { marginTop: Margin.XS },
+        this.bind(this.config, "enableMcpServer", Checkbox, {
+          label: "启用 MCP 调试服务器", restart: true, margin: { marginTop: Margin.XS },
         }),
       ],
     });
-
   }
 
   initializeSettingsWrapper(original) {
@@ -333,21 +341,12 @@ export class PluginConfigView {
     original.after(settingsWrapper, pluginsWrapper);
   }
 
-  createSettingsItem({ name, className, children }) {
-    const newItem = { name, className, children };
-
-    if (className === "bl-about-item") {
-      this.settings_items.push(newItem);
-    } else {
-      const index = this.settings_items.findIndex(
-        item => item.className === "bl-about-item"
-      );
-      if (index === -1) {
-        this.settings_items.push(newItem);
-      } else {
-        this.settings_items.splice(index, 0, newItem);
-      }
-    }
+  createSettingsItem({ id, name, className, children, order = 0 }) {
+    if (this.signal.aborted) return;
+    const item = { id: id || className || name, name, className, children, order };
+    const index = this.settings_items.findIndex(other => other.order > order);
+    if (index < 0) this.settings_items.push(item);
+    else this.settings_items.splice(index, 0, item);
     this._syncCatalogActive();
   }
 }

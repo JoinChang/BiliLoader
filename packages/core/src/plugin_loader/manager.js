@@ -4,17 +4,21 @@ const path = require("path");
 const dns = require("dns");
 const net = require("net");
 const https = require("https");
+const { isDeepStrictEqual } = require("util");
 const electron = require("electron");
 const log = require("../init/clientLog.js");
 const {
   SOURCE_META_FILE,
   isValidPluginId,
-  resolveSafePluginSubpath,
+  readPluginFiles,
+  resolveDependencies,
+  pendingChanges,
   getPluginManifest,
   scanAllPlugins,
 } = require("./manifest.js");
-const { isPathWithin, isTrustedAppUrl, isSafeExternalUrl } = require("../init/security.js");
+const { isPathWithin, isSafeExternalUrl } = require("../init/security.js");
 const { extractZipSafely, validateDirectoryTree } = require("../init/zip.js");
+const { compareVersions } = require("../init/updater.js");
 
 const MAX_REDIRECTS = 5;
 const REQUEST_TIMEOUT_MS = 30000;
@@ -191,32 +195,6 @@ async function resolveSafeRemoteUrl(rawUrl, { allowProxyDnsFallback = false } = 
   return { parsed, address: records[0].address, family: records[0].family };
 }
 
-function compareVersions(current, latest) {
-  const normalize = (version) => {
-    const cleaned = String(version || "0.0.0").trim().replace(/^v/i, "");
-    const [corePart, prereleasePart = ""] = cleaned.split("-", 2);
-    const core = corePart.split(".").map((segment) => {
-      const num = parseInt(segment, 10);
-      return Number.isNaN(num) ? 0 : num;
-    });
-    return { core, prerelease: prereleasePart };
-  };
-
-  const left = normalize(current);
-  const right = normalize(latest);
-  const maxLen = Math.max(left.core.length, right.core.length);
-  for (let idx = 0; idx < maxLen; idx++) {
-    const diff = (right.core[idx] || 0) - (left.core[idx] || 0);
-    if (diff !== 0) return diff;
-  }
-  if (left.prerelease && !right.prerelease) return 1;
-  if (!left.prerelease && right.prerelease) return -1;
-  if (left.prerelease !== right.prerelease) {
-    return right.prerelease.localeCompare(left.prerelease);
-  }
-  return 0;
-}
-
 function normalizeAuthor(author) {
   if (!author) return null;
   if (typeof author === "string") {
@@ -338,11 +316,12 @@ function canUseElectronNet() {
   return Boolean(electron?.net && typeof electron.net.request === "function" && electron.app?.isReady?.());
 }
 
-async function requestViaElectronNet(url, { headers = {}, destFile = null, maxBytes = MAX_JSON_BYTES } = {}) {
+async function requestViaElectronNet(url, options, redirects = 0) {
+  if (redirects > MAX_REDIRECTS) throw new Error("重定向次数过多");
+  const { headers = {}, destFile = null, maxBytes = MAX_JSON_BYTES } = options;
   await resolveSafeRemoteUrl(url, { allowProxyDnsFallback: true });
   return new Promise((resolve, reject) => {
     let settled = false;
-    let redirects = 0;
     let receivedBytes = 0;
     let fileStream = null;
 
@@ -373,22 +352,10 @@ async function requestViaElectronNet(url, { headers = {}, destFile = null, maxBy
     }, REQUEST_TIMEOUT_MS);
 
     req.on("redirect", (_statusCode, _method, redirectUrl) => {
-      redirects += 1;
-      if (redirects > MAX_REDIRECTS) {
-        req.abort();
-        finish(new Error("重定向次数过多"));
-        return;
-      }
-      resolveSafeRemoteUrl(redirectUrl, { allowProxyDnsFallback: true })
-        .then(() => {
-          if (!settled) req.followRedirect();
-        })
-        .catch((err) => {
-          if (!settled) {
-            req.abort();
-            finish(err);
-          }
-        });
+      if (settled) return;
+      // Electron 的手动跳转只允许同步跟进。结束本次请求，逐跳校验后重新发起 GET。
+      finish(null, requestViaElectronNet(redirectUrl, options, redirects + 1));
+      req.abort();
     });
 
     req.on("response", (res) => {
@@ -488,10 +455,12 @@ async function requestViaNode(url, { headers = {}, destFile = null, maxBytes = M
       const statusCode = res.statusCode || 0;
       if (statusCode >= 300 && statusCode < 400 && res.headers.location) {
         res.resume();
-        const nextUrl = new URL(res.headers.location, resolved.parsed).toString();
-        requestViaNode(nextUrl, { headers, destFile, maxBytes }, redirects + 1)
-          .then((result) => finish(null, result))
-          .catch((err) => finish(err));
+        try {
+          const nextUrl = new URL(res.headers.location, resolved.parsed).toString();
+          finish(null, requestViaNode(nextUrl, { headers, destFile, maxBytes }, redirects + 1));
+        } catch (error) {
+          finish(error);
+        }
         return;
       }
 
@@ -703,43 +672,7 @@ function locatePluginRoot(extractDir) {
 
 function validatePluginManifest(pluginDir) {
   const manifest = getPluginManifest(pluginDir);
-  if (!manifest || typeof manifest !== "object" || Array.isArray(manifest)) {
-    throw new Error("manifest.json 格式无效");
-  }
-  if (!isValidPluginId(manifest.id)) {
-    throw new Error(`插件 ID 无效: ${manifest.id || "(空)"}`);
-  }
-  if (typeof manifest.name !== "string" || !manifest.name.trim()) {
-    throw new Error("manifest.json 缺少有效的插件名称 (name)");
-  }
-  if (manifest.version !== undefined && typeof manifest.version !== "string") {
-    throw new Error("manifest.json 中的 version 必须是字符串");
-  }
-  if (manifest.assets !== undefined && !resolveSafePluginSubpath(pluginDir, manifest.assets)) {
-    throw new Error(`manifest.json 中的 assets 路径非法: ${manifest.assets}`);
-  }
-
-  const injects = manifest.injects;
-  if (injects && typeof injects === "object") {
-    for (const key of ["main", "preload", "renderer"]) {
-      if (injects[key] !== undefined && !resolveSafePluginSubpath(pluginDir, injects[key])) {
-        throw new Error(`manifest.json 中的 injects.${key} 路径非法`);
-      }
-    }
-    for (const key of ["documentStart", "pageScripts"]) {
-      if (injects[key] !== undefined) {
-        if (!Array.isArray(injects[key])) {
-          throw new Error(`manifest.json 中的 injects.${key} 必须是数组`);
-        }
-        for (const item of injects[key]) {
-          if (!resolveSafePluginSubpath(pluginDir, item)) {
-            throw new Error(`manifest.json 中的 injects.${key} 包含非法路径`);
-          }
-        }
-      }
-    }
-  }
-
+  readPluginFiles(pluginDir, manifest);
   return manifest;
 }
 
@@ -759,67 +692,94 @@ function findUserPluginDirsById(pluginId) {
   return matches;
 }
 
-function installFromExtractedDir(pluginDir, manifest, sourceMeta) {
-  const pluginsRoot = path.resolve(BiliLoader.path.plugins);
-  fs.mkdirSync(pluginsRoot, { recursive: true });
-
-  const targetDir = path.resolve(pluginsRoot, manifest.id);
-  if (!isPathWithin(targetDir, pluginsRoot) || targetDir === pluginsRoot) {
-    throw new Error(`目标安装路径非法: ${manifest.id}`);
-  }
-
-  const existingDirs = findUserPluginDirsById(manifest.id);
-  if (fs.existsSync(targetDir) && !existingDirs.some((dir) => path.resolve(dir) === targetDir)) {
-    throw new Error(`插件目录已被其他插件占用: ${manifest.id}`);
-  }
-
-  const stamp = `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
-  const stagingDir = path.join(pluginsRoot, `.staging-${manifest.id}-${stamp}`);
+function replaceDirectories(target, existing, prepare) {
+  const root = BiliLoader.path.plugins;
+  const staging = fs.mkdtempSync(path.join(root, ".staging-"));
   const backups = [];
-
   try {
-    fs.cpSync(pluginDir, stagingDir, { recursive: true });
-    if (sourceMeta) {
-      fs.writeFileSync(
-        path.join(stagingDir, SOURCE_META_FILE),
-        JSON.stringify({ ...sourceMeta, installedAt: new Date().toISOString() }, null, 2),
-        "utf-8"
-      );
+    prepare(staging);
+    for (const original of existing) {
+      const backup = staging + "-backup-" + backups.length;
+      fs.renameSync(original, backup);
+      backups.push({ original, backup });
     }
-
-    for (let idx = 0; idx < existingDirs.length; idx++) {
-      const oldDir = existingDirs[idx];
-      const backupDir = path.join(pluginsRoot, `.backup-${manifest.id}-${stamp}-${idx}`);
-      fs.renameSync(oldDir, backupDir);
-      backups.push({ original: oldDir, backup: backupDir });
-    }
-
-    fs.renameSync(stagingDir, targetDir);
-
-    for (const { backup } of backups) {
-      fs.rmSync(backup, { recursive: true, force: true });
-    }
+    fs.renameSync(staging, target);
   } catch (error) {
-    fs.rmSync(stagingDir, { recursive: true, force: true });
     for (const { original, backup } of backups) {
-      if (fs.existsSync(backup) && !fs.existsSync(original)) {
-        try {
-          fs.renameSync(backup, original);
-        } catch (rollbackErr) {
-          log.error(`[BiliLoader] 插件 ${manifest.id} 回滚失败:`, rollbackErr);
-        }
+      try {
+        fs.renameSync(backup, original);
+      } catch (rollbackError) {
+        log.error(`[BiliLoader] 恢复插件失败，备份位于 ${backup}`, rollbackError);
       }
     }
+    fs.rmSync(staging, { recursive: true, force: true });
     throw error;
   }
+  for (const { backup } of backups) {
+    try {
+      fs.rmSync(backup, { recursive: true, force: true });
+    } catch (error) {
+      log.warn("[BiliLoader] 清理旧插件失败", error);
+    }
+  }
+}
 
+function stageChange(id, prepare) {
+  const target = path.join(BiliLoader.path.plugins, ".pending-" + id);
+  replaceDirectories(target, fs.existsSync(target) ? [target] : [], prepare);
+  delete BiliLoader.pendingErrors[id];
+  return target;
+}
+
+function installFromExtractedDir(pluginDir, manifest, sourceMeta) {
+  const { id } = manifest;
+  const root = BiliLoader.path.plugins;
+  const target = path.join(root, id);
+  const existing = findUserPluginDirsById(id);
+  if (fs.existsSync(target) && !existing.includes(target)) {
+    throw new Error(`插件目录已被其他插件占用: ${id}`);
+  }
+
+  function copyPackage(dest) {
+    fs.cpSync(pluginDir, dest, { recursive: true });
+    if (sourceMeta) {
+      const metadata = { ...sourceMeta, installedAt: new Date().toISOString() };
+      fs.writeFileSync(path.join(dest, SOURCE_META_FILE), JSON.stringify(metadata, null, 2));
+    }
+  }
+
+  // 当前进程的 require、动态导入和资源 URL 始终指向启动时的目录。
+  let installed = target;
+  if (sourceMeta && (BiliLoader.plugins[id]?.source === "user" || pendingChanges().has(id))) {
+    const pending = stageChange(id, dir => copyPackage(path.join(dir, "package")));
+    installed = path.join(pending, "package");
+  } else {
+    replaceDirectories(target, existing, copyPackage);
+  }
   return {
-    id: manifest.id,
-    name: manifest.name,
-    version: manifest.version || "0.0.0",
-    path: targetDir,
-    updated: existingDirs.length > 0,
+    id, name: manifest.name, version: manifest.version || "0.0.0",
+    path: installed, updated: existing.length > 0,
   };
+}
+
+function applyPendingChanges() {
+  for (const [id, change] of pendingChanges()) {
+    try {
+      if (change.install) {
+        validateExtractedTree(change.install);
+        const manifest = validatePluginManifest(change.install);
+        installFromExtractedDir(change.install, manifest, null);
+      } else {
+        const { removeData } = JSON.parse(fs.readFileSync(change.removal, "utf8"));
+        removeUserPlugin(id, removeData === true);
+      }
+      fs.rmSync(change.dir, { recursive: true, force: true });
+      delete BiliLoader.pendingErrors[id];
+    } catch (error) {
+      BiliLoader.pendingErrors[id] = "应用插件变更失败：" + error.message;
+      log.error(`[BiliLoader] 应用插件变更失败: ${id}`, error);
+    }
+  }
 }
 
 function isSamePluginSource(existingSource, nextSource) {
@@ -837,42 +797,22 @@ function isSamePluginSource(existingSource, nextSource) {
   return false;
 }
 
-function checkOverwriteConfirmation(manifest, sourceMeta, allowOverwrite) {
-  if (allowOverwrite) return null;
-  const scanned = scanAllPlugins();
-  const existing = Object.hasOwn(scanned, manifest.id) ? scanned[manifest.id] : null;
+function getOverwriteMessage(existing, manifest, sourceMeta) {
   if (!existing) return null;
-
+  const name = existing.manifest.name || manifest.id;
   if (existing.source === "builtin") {
-    return {
-      requiresConfirm: true,
-      confirmReason: "override-builtin",
-      confirmMessage: `安装包内的插件 ID「${manifest.id}」与内置插件「${existing.manifest.name || manifest.id}」相同，继续安装将覆盖内置插件，确认继续吗？`,
-      id: manifest.id,
-      name: manifest.name,
-      version: manifest.version || "0.0.0",
-    };
+    return `安装包内的插件 ID「${manifest.id}」与内置插件「${name}」相同，继续安装将覆盖内置插件，确认继续吗？`;
   }
-
-  if (existing.source === "user" && !isSamePluginSource(existing.installSource, sourceMeta)) {
-    return {
-      requiresConfirm: true,
-      confirmReason: "overwrite-existing",
-      confirmMessage: `插件「${existing.manifest.name || manifest.id}」（${manifest.id}）已存在且安装来源不同，继续安装将覆盖现有插件，确认继续吗？`,
-      id: manifest.id,
-      name: manifest.name,
-      version: manifest.version || "0.0.0",
-    };
+  if (!isSamePluginSource(existing.installSource, sourceMeta)) {
+    return `插件「${name}」（${manifest.id}）已存在且安装来源不同，继续安装将覆盖现有插件，确认继续吗？`;
   }
-
   return null;
 }
 
-function installPluginZipFile(zipPath, sourceMeta, options = {}) {
+async function installPluginZipFile(zipPath, sourceMeta, options = {}) {
   const expectedId = typeof options.expectedId === "string" && options.expectedId.trim()
     ? options.expectedId.trim()
     : null;
-  const allowOverwrite = Boolean(options.allowOverwrite);
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bililoader-plugin-"));
   try {
     let actualZipPath = zipPath;
@@ -889,9 +829,40 @@ function installPluginZipFile(zipPath, sourceMeta, options = {}) {
     if (expectedId && manifest.id !== expectedId) {
       throw new Error(`插件包内声明的 ID（${manifest.id}）与预期 ID（${expectedId}）不一致，已拒绝安装`);
     }
-    const confirmNeeded = checkOverwriteConfirmation(manifest, sourceMeta, allowOverwrite);
-    if (confirmNeeded) {
-      return confirmNeeded;
+    if (options.expectedVersion && (!manifest.version || compareVersions(manifest.version, options.expectedVersion) !== 0)) {
+      throw new Error("下载的插件版本与检查结果不一致，请重新检查更新");
+    }
+    const existing = scanAllPlugins()[manifest.id];
+    if (options.currentVersion && (!existing || (existing.manifest.version || "0.0.0") !== options.currentVersion)) {
+      throw new Error("本地插件已变更，请重新检查更新");
+    }
+    const overwrite = getOverwriteMessage(existing, manifest, sourceMeta);
+    const remote = sourceMeta.type !== "local";
+    const contexts = Object.keys(manifest.injects || {}).filter(key =>
+      ["main", "preload", "renderer", "documentStart", "pageScripts"].includes(key)
+    );
+    const message = overwrite || (remote && !existing ? "确认安装远端插件？" : null);
+    if (message) {
+      const focused = electron.BrowserWindow?.getFocusedWindow?.() || undefined;
+      const choice = await electron.dialog.showMessageBox(focused, {
+        type: "warning",
+        title: overwrite ? "覆盖插件确认" : "安装插件确认",
+        message,
+        detail: [
+          `${manifest.name}（${manifest.id}） ${manifest.version || ""}`,
+          contexts.length && "运行入口：" + contexts.join("、"),
+          contexts.includes("main") && "此插件可在客户端主进程中运行 Node.js 代码。",
+          remote && "来源：" + new URL(sourceMeta.downloadUrl).hostname,
+        ].filter(Boolean).join("\n"),
+        buttons: ["取消", "继续安装"],
+        defaultId: 0,
+        cancelId: 0,
+        noLink: true,
+      });
+      if (choice.response !== 1) return { canceled: true };
+      if (!isDeepStrictEqual(existing, scanAllPlugins()[manifest.id])) {
+        throw new Error("确认期间已有插件发生变化，请重新安装");
+      }
     }
     return installFromExtractedDir(pluginDir, manifest, sourceMeta);
   } finally {
@@ -899,38 +870,21 @@ function installPluginZipFile(zipPath, sourceMeta, options = {}) {
   }
 }
 
-function broadcastGlobalConfig(config) {
-  if (!electron?.webContents?.getAllWebContents) return;
-  for (const wc of electron.webContents.getAllWebContents()) {
-    if (!wc.isDestroyed() && isTrustedAppUrl(wc.mainFrame?.url || wc.getURL())) {
-      wc.send("BiliLoader.configChanged", "", config);
-    }
-  }
-}
-
 function updateDisabledPlugins(updater) {
   const globalConfig = BiliLoader.api.readConfig();
   const current = Array.isArray(globalConfig.disabledPlugins) ? globalConfig.disabledPlugins : [];
   const nextDisabled = updater(new Set(current));
-  const nextConfig = {
-    ...globalConfig,
-    disabledPlugins: Array.from(nextDisabled),
-  };
-  if (!BiliLoader.api.writeConfig("", nextConfig)) {
-    throw new Error("保存插件配置失败");
-  }
-  broadcastGlobalConfig(nextConfig);
-  return nextConfig;
+  BiliLoader.api.patchConfig("", { disabledPlugins: Array.from(nextDisabled) });
 }
 
 function getUpdatableSourceInfo(plugin) {
   const installSource = plugin.installSource;
+  if (installSource?.type === "github" && installSource.pinnedRef) return null;
   if (installSource?.type === "github" && installSource.owner && installSource.repo) {
     return {
       type: "github",
       owner: installSource.owner,
       repo: installSource.repo,
-      ref: installSource.pinnedRef || null,
     };
   }
   if (installSource?.type === "registry" && installSource.registryUrl) {
@@ -967,6 +921,7 @@ function listPlugins() {
   const globalEnabled = Boolean(globalConfig?.enabled);
   const disabledSet = new Set(Array.isArray(globalConfig?.disabledPlugins) ? globalConfig.disabledPlugins : []);
   const scanned = scanAllPlugins();
+  const { errors } = resolveDependencies(scanned, disabledSet);
   const loadedPlugins = BiliLoader.plugins || {};
   const pluginErrors = BiliLoader.pluginErrors || {};
 
@@ -978,15 +933,17 @@ function listPlugins() {
     const loaded = Object.hasOwn(loadedPlugins, id) ? loadedPlugins[id] : null;
     const enabled = !disabledSet.has(id);
     const version = plugin.manifest.version || "0.0.0";
-    const loadedVersion = loaded?.manifest?.version || null;
-    const shouldBeLoaded = globalEnabled && enabled;
+    const loadedVersion = loaded ? loaded.manifest.version || "0.0.0" : null;
+    const blocked = plugin.manifestError || errors.get(id);
+    const error = BiliLoader.pendingErrors[id] || blocked || pluginErrors[id] || null;
+    const shouldBeLoaded = globalEnabled && enabled && !blocked;
     const pendingRestart = Boolean(
-      (shouldBeLoaded !== Boolean(loaded))
+      (shouldBeLoaded !== Boolean(loaded) && !(shouldBeLoaded && pluginErrors[id]))
       || (loaded && (loadedVersion !== version || path.resolve(loaded.path.plugin) !== path.resolve(plugin.path.plugin)))
     );
 
-    const deps = Array.isArray(plugin.manifest.dependencies) ? plugin.manifest.dependencies : [];
-    const missingDependencies = deps.filter((depId) => !Object.hasOwn(scanned, depId) || disabledSet.has(depId));
+    const deps = plugin.manifestError ? [] : (plugin.manifest.dependencies || []);
+    const missingDependencies = deps.filter((depId) => !Object.hasOwn(scanned, depId) || disabledSet.has(depId) || errors.has(depId));
 
     items.push({
       id,
@@ -1006,11 +963,12 @@ function listPlugins() {
       canCheckUpdate: plugin.source === "user" && Boolean(getUpdatableSourceInfo(plugin)),
       path: plugin.path.plugin,
       enabled,
-      loaded: Boolean(loaded),
+      loaded: Boolean(loaded && !pluginErrors[id]),
+      blocked: Boolean(blocked),
       loadedVersion,
       pendingRestart,
       uninstalled: false,
-      error: Object.hasOwn(pluginErrors, id) ? pluginErrors[id] : null,
+      error,
     });
   }
 
@@ -1038,7 +996,7 @@ function listPlugins() {
       loadedVersion: loaded.manifest?.version || "0.0.0",
       pendingRestart: true,
       uninstalled: true,
-      error: pluginErrors[id] || null,
+      error: BiliLoader.pendingErrors[id] || pluginErrors[id] || null,
     });
   }
 
@@ -1076,14 +1034,14 @@ async function installPluginFromRemote(input, options = {}) {
   const parsed = parsePluginSource(input);
   const expectedId = options?.expectedId
     || (input && typeof input === "object" ? (input.expectedId || input.id || null) : null);
-  const allowOverwrite = Boolean(
-    options?.allowOverwrite || (input && typeof input === "object" && input.allowOverwrite)
-  );
   let downloadUrl;
   let sourceMeta;
 
   if (parsed.type === "github") {
-    const resolved = await resolveGithubDownload(parsed);
+    const target = options?.expectedVersion && !parsed.ref
+      ? { ...parsed, ref: options.expectedVersion, isTag: true }
+      : parsed;
+    const resolved = await resolveGithubDownload(target);
     downloadUrl = resolved.downloadUrl;
     sourceMeta = {
       type: "github",
@@ -1097,27 +1055,23 @@ async function installPluginFromRemote(input, options = {}) {
     };
   } else {
     downloadUrl = parsed.url;
-    sourceMeta = parsed.registryUrl
-      ? {
-          type: "registry",
-          registryUrl: parsed.registryUrl,
-          downloadUrl,
-          github: parsed.github || null,
-        }
-      : {
-          type: "zip",
-          downloadUrl,
-          github: parsed.github || null,
-        };
+    sourceMeta = { type: "zip", downloadUrl, github: parsed.github || null };
   }
 
+  if (parsed.registryUrl) {
+    sourceMeta = { type: "registry", registryUrl: parsed.registryUrl, downloadUrl, github: parsed.github || null };
+  }
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "bililoader-download-"));
   try {
     const zipPath = path.join(tempDir, "plugin.zip");
     log.info(`[BiliLoader] 下载插件: ${downloadUrl}`);
     await downloadFile(downloadUrl, zipPath);
-    const result = installPluginZipFile(zipPath, sourceMeta, { expectedId, allowOverwrite });
-    if (!result.requiresConfirm) {
+    const result = await installPluginZipFile(zipPath, sourceMeta, {
+      expectedId,
+      expectedVersion: options?.expectedVersion,
+      currentVersion: options?.currentVersion,
+    });
+    if (!result.canceled) {
       log.info(`[BiliLoader] 插件安装完成: ${result.id}@${result.version}`);
     }
     return result;
@@ -1146,23 +1100,8 @@ async function installPluginFromLocal() {
     type: "local",
     fileName: path.basename(targetZip),
   };
-  let result = installPluginZipFile(targetZip, sourceMeta, { allowOverwrite: false });
-  if (result.requiresConfirm) {
-    const focused = electron.BrowserWindow?.getFocusedWindow?.() || undefined;
-    const choice = await electron.dialog.showMessageBox(focused, {
-      type: "warning",
-      title: "覆盖插件确认",
-      message: result.confirmMessage,
-      buttons: ["取消", "继续安装"],
-      defaultId: 0,
-      cancelId: 0,
-      noLink: true,
-    });
-    if (choice.response !== 1) {
-      return { canceled: true };
-    }
-    result = installPluginZipFile(targetZip, sourceMeta, { allowOverwrite: true });
-  }
+  const result = await installPluginZipFile(targetZip, sourceMeta);
+  if (result.canceled) return result;
   log.info(`[BiliLoader] 本地插件安装完成: ${result.id}@${result.version}`);
   return { canceled: false, ...result };
 }
@@ -1171,11 +1110,23 @@ function uninstallPlugin(pluginId, { removeData = false } = {}) {
   if (!isValidPluginId(pluginId)) {
     throw new Error(`无效的插件 ID: ${pluginId}`);
   }
-  const userDirs = findUserPluginDirsById(pluginId);
-  if (userDirs.length === 0) {
+  if (scanAllPlugins()[pluginId]?.source !== "user") {
     throw new Error("该插件不是用户安装的插件，无法卸载");
   }
+  const pendingRestart = Boolean(BiliLoader.plugins[pluginId] || pendingChanges().has(pluginId));
+  if (BiliLoader.plugins[pluginId]?.source === "user" || pendingChanges().has(pluginId)) {
+    stageChange(pluginId, dir => {
+      fs.writeFileSync(path.join(dir, "remove.json"), JSON.stringify({ removeData }));
+    });
+  } else {
+    removeUserPlugin(pluginId, removeData);
+  }
+  const restoredBuiltin = scanAllPlugins()[pluginId]?.source === "builtin";
+  return { id: pluginId, restoredBuiltin, pendingRestart };
+}
 
+function removeUserPlugin(pluginId, removeData) {
+  const userDirs = findUserPluginDirsById(pluginId);
   const pluginsRoot = path.resolve(BiliLoader.path.plugins);
   for (const dirPath of userDirs) {
     const resolved = path.resolve(dirPath);
@@ -1193,7 +1144,7 @@ function uninstallPlugin(pluginId, { removeData = false } = {}) {
     }
   }
 
-  const remaining = scanAllPlugins();
+  const remaining = scanAllPlugins(false);
   const restoredBuiltin = Boolean(Object.hasOwn(remaining, pluginId) && remaining[pluginId].source === "builtin");
   if (!restoredBuiltin) {
     updateDisabledPlugins((set) => {
@@ -1203,11 +1154,6 @@ function uninstallPlugin(pluginId, { removeData = false } = {}) {
   }
 
   log.info(`[BiliLoader] 已卸载插件: ${pluginId}`);
-  return {
-    id: pluginId,
-    restoredBuiltin,
-    pendingRestart: Boolean(BiliLoader.plugins && Object.hasOwn(BiliLoader.plugins, pluginId)),
-  };
 }
 
 function normalizeRegistryPlugin(raw, registryUrl) {
@@ -1257,9 +1203,15 @@ async function fetchPluginRegistry(registryUrl) {
     throw new Error("插件源 JSON 缺少 plugins 数组");
   }
 
+  const installed = scanAllPlugins();
   const plugins = rawList
     .map((entry) => normalizeRegistryPlugin(entry, parsed.toString()))
     .filter(Boolean);
+  for (const item of plugins) {
+    const current = item.id ? installed[item.id] : null;
+    item.currentVersion = current ? current.manifest.version || "0.0.0" : null;
+    item.hasUpdate = Boolean(item.currentVersion && item.version && compareVersions(item.currentVersion, item.version) > 0);
+  }
 
   return {
     url: parsed.toString(),
@@ -1307,11 +1259,10 @@ async function checkSinglePluginUpdate(plugin, registryCache) {
   }
 
   if (sourceInfo.type === "registry") {
-    let registry = registryCache.get(sourceInfo.registryUrl);
-    if (!registry) {
-      registry = await fetchPluginRegistry(sourceInfo.registryUrl);
-      registryCache.set(sourceInfo.registryUrl, registry);
+    if (!registryCache.has(sourceInfo.registryUrl)) {
+      registryCache.set(sourceInfo.registryUrl, fetchPluginRegistry(sourceInfo.registryUrl));
     }
+    const registry = await registryCache.get(sourceInfo.registryUrl);
     const matched = registry.plugins.find((item) => item.id === id);
     if (!matched) {
       return { id, currentVersion, hasUpdate: false, error: "插件源中未找到该插件" };
@@ -1321,7 +1272,7 @@ async function checkSinglePluginUpdate(plugin, registryCache) {
       id,
       currentVersion,
       latestVersion,
-      hasUpdate: Boolean(latestVersion && compareVersions(currentVersion, latestVersion) > 0),
+      hasUpdate: matched.hasUpdate,
       downloadUrl: matched.downloadUrl,
       repository: matched.repository,
       registryUrl: sourceInfo.registryUrl,
@@ -1386,6 +1337,7 @@ async function openPluginFolder(pluginId = null) {
 }
 
 module.exports = {
+  applyPendingChanges,
   isBlockedIp,
   validateRemoteUrl,
   resolveSafeRemoteUrl,

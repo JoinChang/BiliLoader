@@ -10,23 +10,23 @@ const loader = new PluginMainLoader();
 loader.initialize();
 observeBiliApp(app => loader.onBiliAppReady(app));
 
+const debug = BiliLoader.api.readConfig().enableMcpServer === true;
+const needsSubframes = BiliLoader.pluginOrder.some(id => {
+  const plugin = BiliLoader.plugins[id];
+  return plugin.path.injects.pageScripts.length && plugin.manifest.frames !== "main";
+});
+
 // Electron 22 按 constructor.name 筛选窗口，所有模块也需要共用同一个构造函数。
 function observeNewBrowserWindow(callback) {
   class BrowserWindow extends NativeBrowserWindow {
     constructor(config) {
       const webPreferences = config?.webPreferences || {};
-      // 直播间 iframe 等 B 站子帧需要运行 preload 注入只读 pageScripts，仅在未启用 nodeIntegration 时开启子帧 preload。
-      const enableSubFramePreload = !webPreferences.nodeIntegration;
-      super({
-        ...config,
-        webPreferences: {
-          ...webPreferences,
-          devTools: true,
-          nodeIntegrationInSubFrames: enableSubFramePreload
-            ? true
-            : Boolean(webPreferences.nodeIntegrationInSubFrames),
-        }
-      });
+      const preferences = { ...webPreferences };
+      if (debug) preferences.devTools = true;
+      if (needsSubframes && !webPreferences.nodeIntegration) {
+        preferences.nodeIntegrationInSubFrames = true;
+      }
+      super({ ...config, webPreferences: preferences });
       callback(this);
     }
   }
@@ -40,14 +40,12 @@ function observeNewBrowserWindow(callback) {
 
 // 监听窗口创建
 observeNewBrowserWindow(window => {
-  // F12 打开 DevTools
-  window.webContents.on("before-input-event", (event, input) => {
-    if (input.key === "F12" && input.type === "keyUp") {
-      window.webContents.toggleDevTools();
-    }
-  });
+  if (debug) {
+    window.webContents.on("before-input-event", (event, input) => {
+      if (input.key === "F12" && input.type === "keyUp") window.webContents.toggleDevTools();
+    });
+  }
 
-  // 注册 local:// 协议
   protocolRegister(window.webContents.session.protocol);
 
   // 把日志发给渲染进程

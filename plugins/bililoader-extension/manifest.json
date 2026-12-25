@@ -1,10 +1,12 @@
 {
+  "$schema": "https://raw.githubusercontent.com/JoinChang/BiliLoader/main/packages/core/src/plugin_loader/manifest.schema.json",
   "manifest_version": 1,
   "id": "bililoader-extension",
   "type": "extension",
   "name": "BiliLoader 附属插件",
   "version": "0.1.0-beta.2",
   "description": "为哔哩哔哩 PC 客户端添加一些实用功能。",
+  "defaults": "./defaults.json",
   "assets": "./assets",
   "injects": {
     "renderer": "./src/renderer.js",

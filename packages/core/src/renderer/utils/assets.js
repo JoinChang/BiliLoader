@@ -1,7 +1,7 @@
 export class AssetsManager {
   constructor(pluginId) {
     this.pluginId = pluginId;
-    this._base = `local://plugin/${pluginId}`;
+    this._base = `bililoader://plugin/${pluginId}`;
     this._cache = {};
   }
 

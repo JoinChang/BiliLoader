@@ -3,12 +3,16 @@ const log = require("./clientLog.js");
 const path = require("path");
 const pkg = require("../../package.json");
 
-const { ensureDirectories, readConfig, writeConfig } = require("./config.js");
+const { ensureDirectories, readConfig, writeConfig, patchConfig } = require("./config.js");
+// 从 beta.2 升级时，旧入口在覆盖文件前已经缓存了缺少完整性校验的更新器。
+const updaterPath = require.resolve("./updater.js");
+if (require.cache[updaterPath] && !require.cache[updaterPath].exports.verifyPendingManifest) {
+  delete require.cache[updaterPath];
+}
 const { checkBiliLoaderUpdate, updateBiliLoader } = require("./updater.js");
 const { getProfilePath } = require("./paths.js");
 const {
   isTrustedAppUrl,
-  isBilibiliWebUrl,
   isTrustedMainFrame,
   assertTrustedMainFrame,
   validateExternalUrl,
@@ -118,6 +122,7 @@ const BiliLoader = {
   api: {
     readConfig,
     writeConfig,
+    patchConfig,
     openExternal: (url) => electron.shell.openExternal(validateExternalUrl(url)),
     openProfileFolder: async () => {
       ensureDirectories([BiliLoader.path.profile]);
@@ -140,7 +145,9 @@ const BiliLoader = {
     getCache,
   },
   plugins: Object.create(null),
+  pluginOrder: [],
   pluginErrors: Object.create(null),
+  pendingErrors: Object.create(null),
 };
 
 // 初始化
@@ -152,6 +159,18 @@ ensureDirectories([
 
 globalThis.BiliLoader = BiliLoader;
 
+// 插件和框架管理操作仅供客户端主界面使用。
+const managementMethods = new Set([
+  "openProfileFolder", "checkBiliLoaderUpdate", "updateBiliLoader",
+  "listPlugins", "setPluginEnabled", "installPluginFromRemote",
+  "installPluginFromLocal", "uninstallPlugin", "checkPluginUpdate",
+  "fetchPluginRegistry", "openPluginFolder",
+]);
+
+function isClientIndex(event) {
+  return new URL(event.senderFrame.url).pathname.endsWith("/index.html");
+}
+
 // IPC 注册
 const { ipcMain } = require("electron");
 
@@ -161,7 +180,7 @@ ipcMain.on("BiliLoader.BiliLoader.BiliLoader", (event) => {
     return;
   }
   const { api, ...safeObj } = BiliLoader;
-  event.returnValue = safeObj;
+  event.returnValue = { ...safeObj, hiddenMethods: isClientIndex(event) ? [] : [...managementMethods] };
 });
 
 ipcMain.on("BiliLoader.readPluginConfig", (event, pluginId) => {
@@ -174,57 +193,31 @@ ipcMain.on("BiliLoader.readPluginConfig", (event, pluginId) => {
 
 // API 方法白名单
 const API_WHITELIST = new Set([
-  "readConfig", "writeConfig", "openExternal", "openProfileFolder",
-  "relaunch", "checkBiliLoaderUpdate", "updateBiliLoader", "setCache", "getCache",
-  "listPlugins", "setPluginEnabled", "installPluginFromRemote",
-  "installPluginFromLocal", "uninstallPlugin", "checkPluginUpdate",
-  "fetchPluginRegistry", "openPluginFolder",
+  "readConfig", "writeConfig", "patchConfig", "openExternal", "relaunch", "setCache", "getCache",
+  ...managementMethods,
 ]);
 
 ipcMain.handle("BiliLoader.BiliLoader.api", async (event, method, args) => {
   assertTrustedMainFrame(event, method);
-  if (!API_WHITELIST.has(method)) {
+  if (!API_WHITELIST.has(method) || (managementMethods.has(method) && !isClientIndex(event))) {
     throw new Error(`不允许的 API 方法: ${method}`);
   }
   const callArgs = args === undefined ? [] : args;
   if (!Array.isArray(callArgs)) {
     throw new Error("无效的 API 参数列表");
   }
-  if (method === "writeConfig") {
+  if (method === "writeConfig" || method === "patchConfig") {
     const targetId = callArgs[0];
     const isFrameworkConfig = targetId === "" || targetId === null || targetId === undefined;
     const isRegisteredPlugin = typeof targetId === "string" && Object.hasOwn(BiliLoader.plugins, targetId);
+    if (isFrameworkConfig && !isClientIndex(event)) throw new Error("仅客户端主界面可修改框架配置");
     if (!isFrameworkConfig && !isRegisteredPlugin) {
       throw new Error("不允许写入未注册插件的配置");
     }
   }
   try {
-    const result = await Promise.resolve(BiliLoader.api[method](...callArgs));
-    // 配置写入后广播到所有窗口
-    if (method === "writeConfig" && result) {
-      const [pluginId, config] = callArgs;
-      const isGlobal = !pluginId;
-      for (const wc of electron.webContents.getAllWebContents()) {
-        if (wc.isDestroyed()) continue;
-        const mainUrl = wc.mainFrame?.url || wc.getURL();
-        if (isGlobal) {
-          if (isTrustedAppUrl(mainUrl)) {
-            wc.send("BiliLoader.configChanged", "", config);
-          }
-          continue;
-        }
-        if (isTrustedAppUrl(mainUrl) || isBilibiliWebUrl(mainUrl)) {
-          wc.send("BiliLoader.configChanged", pluginId, config);
-        }
-        const frames = wc.mainFrame?.framesInSubtree || [];
-        for (const frame of frames) {
-          if (frame !== wc.mainFrame && isBilibiliWebUrl(frame.url)) {
-            frame.send("BiliLoader.configChanged", pluginId, config);
-          }
-        }
-      }
-    }
-    return result;
+    if (method === "readConfig") return readConfig(callArgs[0], true);
+    return await BiliLoader.api[method](...callArgs);
   } catch (error) {
     log.error(`[BiliLoader] API 执行失败: ${method}`, error);
     throw new Error(error.message || String(error));

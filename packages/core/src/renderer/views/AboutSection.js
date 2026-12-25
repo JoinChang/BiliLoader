@@ -79,7 +79,8 @@ export function createAboutSection(view) {
 
   view.createSettingsItem({
     name: "关于 BiliLoader",
-    className: "bl-about-item",
+    id: "bililoader-about",
+    order: Infinity,
     children: [h(AboutPanel)],
   });
 

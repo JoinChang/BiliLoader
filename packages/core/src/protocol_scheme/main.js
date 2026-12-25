@@ -1,24 +1,20 @@
-const { app, protocol, net } = require("electron");
+const { protocol, net } = require("electron");
 const fs = require("fs");
 const path = require("path");
 const { pathToFileURL } = require("url");
 const { linuxPort } = require("../init/paths.js");
 const { isPathWithin } = require("../init/security.js");
 
-app.on("ready", () => {
-  const schemes = ["local"];
-  const old_schemes = app.commandLine.getSwitchValue("fetch-schemes");
-  const new_schemes = [old_schemes, ...schemes].join(",");
-  app.commandLine.appendSwitch("fetch-schemes", new_schemes);
-});
+// local:// 由客户端处理（包括字体等原生资源），加载器使用独立协议。
+const SCHEME = "bililoader";
+const registeredProtocols = new WeakSet();
 
 protocol.registerSchemesAsPrivileged([
   {
-    scheme: "local",
+    scheme: SCHEME,
     privileges: {
       standard: false,
       secure: linuxPort,
-      allowServiceWorkers: true,
       corsEnabled: linuxPort,
       supportFetchAPI: true,
       stream: true,
@@ -96,7 +92,7 @@ function resolveFile(url) {
   } catch {
     return null;
   }
-  if (parsed.protocol !== "local:") return null;
+  if (parsed.protocol !== `${SCHEME}:`) return null;
 
   const rawPath = decodeRawPath(parsed.pathname);
   if (rawPath === null) return null;
@@ -122,9 +118,9 @@ function resolveFile(url) {
 exports.resolveFile = resolveFile;
 
 exports.protocolRegister = (protocol) => {
-  if (protocol.isProtocolIntercepted("local")) return;
+  if (registeredProtocols.has(protocol)) return;
   if (linuxPort) {
-    protocol.handle("local", async req => {
+    protocol.handle(SCHEME, async req => {
       const file = resolveFile(req.url);
       if (!file) return new Response(null, { status: 404 });
       const response = await net.fetch(pathToFileURL(file).href);
@@ -132,10 +128,11 @@ exports.protocolRegister = (protocol) => {
       headers.set("Access-Control-Allow-Origin", "https://bilipc.bilibili.com");
       return new Response(response.body, { headers, status: response.status });
     });
-    return;
+  } else {
+    protocol.registerFileProtocol(SCHEME, (req, callback) => {
+      const file = resolveFile(req.url);
+      callback(file ? { path: file } : { error: -6 });
+    });
   }
-  protocol.interceptFileProtocol("local", (req, callback) => {
-    const file = resolveFile(req.url);
-    callback(file ? { path: file } : { error: -6 });
-  });
+  registeredProtocols.add(protocol);
 };

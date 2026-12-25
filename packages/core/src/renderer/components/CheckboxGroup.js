@@ -18,7 +18,7 @@ export class CheckboxGroup extends BaseComponent {
     },
   }) {
     super({ margin });
-    this.values = Vue.ref(new Set(defaultValue));
+    this.value = Vue.ref(defaultValue);
 
     this._label = label;
     this._wrapper_component = "div";
@@ -31,10 +31,9 @@ export class CheckboxGroup extends BaseComponent {
         color,
         disabled: disabled || option.disabled,
         onChange: (checked) => {
-          const next = new Set(this.values.value);
+          const next = new Set(this.value.value);
           checked ? next.add(option.value) : next.delete(option.value);
-          this.values.value = next;
-          onChange([...next]);
+          return this._changeValue([...next], onChange);
         },
         margin: { marginRight: Margin.LG },
       });
@@ -42,10 +41,17 @@ export class CheckboxGroup extends BaseComponent {
       return cb;
     });
 
+    this._options = options;
+    this._checkboxes = checkboxes;
     this._component = "div";
     this._slots = {
       default: () => checkboxes.map((cb) => cb.renderVNode()),
     };
+  }
+
+  setValue(values) {
+    super.setValue(values);
+    this._checkboxes.forEach((cb, index) => cb.setValue(values.includes(this._options[index].value)));
   }
 
   _initVNode() {

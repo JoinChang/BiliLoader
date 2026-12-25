@@ -1,4 +1,3 @@
-const { log } = require("./logger.js");
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
@@ -9,17 +8,25 @@ const MCP_DEBUG_MAX_BYTES = 1024 * 1024;
 
 const profilePath = getProfilePath();
 
-// 检查并应用待处理的更新
-const { applyPendingUpdate } = require("./init/updater.js");
-const homePath = path.resolve(__dirname, "../../..");
-applyPendingUpdate(profilePath, homePath);
+// 只在暂存更新存在时预加载更新器。成功后从磁盘重新执行入口及其核心依赖。
+if (fs.existsSync(path.join(profilePath, "pending-update"))) {
+  const { applyPendingUpdate } = require("./init/updater.js");
+  if (applyPendingUpdate(profilePath, path.resolve(__dirname, "../../.."))) {
+    for (const file of Object.keys(require.cache)) {
+      if (file.startsWith(__dirname + path.sep)) delete require.cache[file];
+    }
+    return require(__filename);
+  }
+}
+
+const { log } = require("./logger.js");
 
 // 读取配置（仅读一次）
 let globalConfig = {};
 try {
   const configPath = path.join(profilePath, "config.json");
   if (fs.existsSync(configPath)) {
-    globalConfig = JSON.parse(fs.readFileSync(configPath, "utf-8"));
+    globalConfig = JSON.parse(fs.readFileSync(configPath, "utf-8")) ?? {};
   }
 } catch {}
 
@@ -36,7 +43,12 @@ require("./init/main.js");
 
 // 加载插件
 const { loadPluginsIfEnabled } = require("./plugin_loader/manifest.js");
-loadPluginsIfEnabled();
+try {
+  require("./plugin_loader/manager.js").applyPendingChanges();
+  loadPluginsIfEnabled();
+} catch (error) {
+  log("插件加载中断，继续启动客户端:", error.message);
+}
 
 // 注入 BrowserWindow hook 和 Preload
 require("./hooks/window.js");
@@ -45,28 +57,24 @@ require("./hooks/window.js");
 if (globalConfig.enableMcpServer) {
   try {
     const { app } = require("electron");
-    const debugPort = (globalConfig.mcpDebugPort || 9222) + 1;
+    const debugPort = Number(globalConfig.mcpDebugPort || 9222) + 1;
     const expectedHost = `127.0.0.1:${debugPort}`;
     const debugToken = crypto.randomBytes(32).toString("hex");
     const expectedAuth = Buffer.from(`Bearer ${debugToken}`, "utf8");
     const tokenPath = path.join(profilePath, "mcp-debug.token");
 
-    fs.mkdirSync(profilePath, { recursive: true });
-    fs.writeFileSync(
-      tokenPath,
-      JSON.stringify({ port: debugPort, token: debugToken, pid: process.pid }),
-      { encoding: "utf8", mode: 0o600 }
-    );
     const cleanupTokenFile = () => {
       try {
         const current = JSON.parse(fs.readFileSync(tokenPath, "utf8"));
-        if (current?.pid === process.pid) fs.rmSync(tokenPath, { force: true });
-      } catch {}
+        if (current?.pid === process.pid && current.token === debugToken) {
+          fs.rmSync(tokenPath, { force: true });
+        }
+      } catch (error) {
+        if (error.code !== "ENOENT") log("清理主进程调试令牌失败:", error.message);
+      }
     };
-    app.once("will-quit", cleanupTokenFile);
-    process.once("exit", cleanupTokenFile);
 
-    require("http").createServer((req, res) => {
+    const server = require("http").createServer((req, res) => {
       if (req.method !== "POST") {
         res.writeHead(405);
         res.end();
@@ -132,10 +140,34 @@ if (globalConfig.enableMcpServer) {
           res.end(JSON.stringify({ ok: false, error: e.message }));
         }
       });
-    }).listen(debugPort, "127.0.0.1", () => {
+    });
+    server.on("error", (error) => log("主进程调试服务出错:", error.message));
+    server.listen(debugPort, "127.0.0.1", () => {
+      try {
+        fs.mkdirSync(profilePath, { recursive: true });
+        fs.writeFileSync(
+          tokenPath,
+          JSON.stringify({ port: debugPort, token: debugToken, pid: process.pid }),
+          { encoding: "utf8", mode: 0o600 }
+        );
+      } catch (error) {
+        server.close();
+        log("保存主进程调试令牌失败:", error.message);
+        return;
+      }
+      // 客户端可能在 before-quit 后直接结束进程，等同步监听器有机会取消退出后再清理。
+      app.on("before-quit", (event) => {
+        setImmediate(() => {
+          if (!event.defaultPrevented) cleanupTokenFile();
+        });
+      });
+      app.once("will-quit", cleanupTokenFile);
+      process.once("exit", cleanupTokenFile);
       log(`主进程调试服务已启动: http://127.0.0.1:${debugPort}`);
     });
-  } catch {}
+  } catch (error) {
+    log("启动主进程调试服务失败:", error.message);
+  }
 }
 
 // 打开主程序

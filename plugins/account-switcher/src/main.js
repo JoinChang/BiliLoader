@@ -1,5 +1,5 @@
 // 运行在 Electron 主进程下的插件入口
-const { ipcMain, session } = require("electron");
+const { session } = require("electron");
 
 function getAccounts() {
   const accounts = biliApp.storeService.getSavedAccounts() || [];
@@ -137,13 +137,8 @@ const methods = {
   addAccount,
 };
 
-exports.onBrowserWindowCreated = (_window, { readConfig }) => {
-  if (exports._ipcRegistered) return;
-  exports._ipcRegistered = true;
-
-  ipcMain.handle("BiliLoader.account-switcher.api", async (_event, method, ...args) => {
-    const fn = methods[method];
-    if (!fn) throw new Error(`未知方法: ${method}`);
-    return await fn(...args);
-  });
+exports.onActivate = ({ ipc }) => {
+  for (const [name, handler] of Object.entries(methods)) {
+    ipc.handle(name, handler);
+  }
 };

@@ -33,11 +33,13 @@ if (!coreSnapshot || typeof coreSnapshot !== "object") {
   return;
 }
 
+const { hiddenMethods, ...snapshot } = coreSnapshot;
 Object.defineProperty(globalThis, "BiliLoader", {
   value: {
-    ...coreSnapshot,
+    ...snapshot,
     api: {
       readConfig: (...args) => invokeAPI("readConfig", args),
+      patchConfig: (id, changes) => invokeAPI("patchConfig", [id, changes]),
       writeConfig: (...args) => invokeAPI("writeConfig", args),
       openExternal: (...args) => invokeAPI("openExternal", args),
       openProfileFolder: () => invokeAPI("openProfileFolder", []),
@@ -68,17 +70,8 @@ Object.defineProperty(globalThis, "BiliLoader", {
   }
 });
 
+for (const method of hiddenMethods) delete BiliLoader.api[method];
 contextBridge.exposeInMainWorld("BiliLoader", BiliLoader);
-
-// 劫持客户端方法: window.biliBridgePc.callNativeSync()
-const originalSendSync = ipcRenderer.sendSync;
-ipcRenderer.sendSync = function (channel, ...args) {
-  // 不让客户端屏蔽 console.log 等方法
-  if (channel === "config/getIsShowConsoleLog") {
-    return true;
-  }
-  return originalSendSync.call(this, channel, ...args);
-};
 
 // 监听 ipcMain 日志事件
 ipcRenderer.on("BiliLoader.BiliLoader.log", (event, ...args) => {

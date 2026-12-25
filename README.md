@@ -63,7 +63,46 @@ example-plugin/
     │   ├─main.js           // 运行在 Electron 主进程下的插件入口
     │   ├─preload.js        // Electron 主进程与渲染进程交互的桥梁
     │   └─renderer.js       // 运行在 Electron 渲染进程下的页面脚本
+    ├─defaults.json         // 可选，跨进程共用的默认配置
     └─manifest.json         // 存放插件信息
+```
+
+在 `manifest.json` 中按需声明入口，路径相对于插件目录。可选的 `$schema` 让编辑器提供字段补全和校验。
+
+```json
+{
+  "$schema": "https://raw.githubusercontent.com/JoinChang/BiliLoader/main/packages/core/src/plugin_loader/manifest.schema.json",
+  "manifest_version": 1,
+  "id": "example-plugin",
+  "name": "示例插件",
+  "version": "1.0.0",
+  "defaults": "./defaults.json",
+  "injects": { "renderer": "./src/renderer.js" }
+}
+```
+
+- `dependencies` 是必需插件的 ID 数组。依赖缺失、已禁用或循环依赖时，插件管理会显示原因。
+- `injects` 支持 `main`、`preload`、`renderer` 三个入口，以及脚本数组 `documentStart` 和 `pageScripts`。前者在客户端主界面尽早运行，后者默认还会注入哔哩哔哩网页帧。只需要客户端主帧时，在清单顶层设置 `"frames": "main"`。
+- 主进程入口具有 Node.js 权限，请只安装可信插件。运行中的插件更新和卸载在下次启动生效。通过 GitHub 指定标签或分支安装时固定该引用。
+
+| 环境 | 可用接口 |
+| --- | --- |
+| Main | 在 `onActivate(ctx)` 中一次性注册 `ctx.ipc.handle(name, handler)` 和 `ctx.webRequest.addRule({ patterns, enabled, handler })`。客户端服务就绪时触发 `onBiliAppReady(app, ctx)`，创建窗口时触发 `onBrowserWindowCreated(window, ctx)`，退出时调用 `onDeactivate(ctx)`。主进程钩子同步调用，异步工作不会阻塞窗口创建。 |
+| Preload | 通过 `ctx.ipc.invoke(name, ...args)` 调用本插件注册的方法。Main 和 Preload 都可用 `ctx.config.get(key)` 读取配置，用 `ctx.config.onChange(config => …)` 接收完整配置。 |
+| Renderer | 在 `onReady(ctx)`、`onPageLoaded(url, ctx)`、`onPageUnloaded(url, ctx)` 和 `onSettingsPageLoaded(view, ctx)` 中使用 `ctx.config` 和 `ctx.assets`。用 `ctx.config.set(key, value)` 或 `ctx.config.patch(changes)` 保存修改，`ctx.config.onChange((key, value) => …)` 接收字段变化。 |
+
+渲染端的 `ctx.signal` 和 `ctx.onDispose(fn)` 跟随当前钩子的作用域。位置变化时释放页面资源，窗口离开时释放 `onReady` 注册的资源。设置控件可以直接绑定配置，保存失败时恢复原值。
+
+```js
+export function onSettingsPageLoaded(view, { config }) {
+  view.createSettingsItem({
+    id: "example-plugin",
+    name: "示例插件",
+    children: [
+      view.bind(config, "enabled", BiliComponents.Checkbox, { label: "启用功能" }),
+    ],
+  });
+}
 ```
 
 ## 特别鸣谢

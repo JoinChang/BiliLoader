@@ -99,36 +99,101 @@ function safeFile(filePath) {
   }
 }
 
-function buildPluginEntry(pluginPath, manifest, source) {
-  const injects = manifest.injects || {};
-  const pluginId = manifest.id;
-  const assetsDir = manifest.assets
-    ? resolveSafePluginSubpath(pluginPath, manifest.assets)
-    : null;
+function readPluginFiles(pluginPath, manifest) {
+  if (!isValidPluginId(manifest?.id)) throw new Error("插件 ID 无效");
+  if (manifest.manifest_version !== undefined && manifest.manifest_version !== 1) {
+    throw new Error("不支持的 manifest_version");
+  }
+  if (typeof manifest.name !== "string" || !manifest.name.trim()) throw new Error("插件名称无效");
+  if (manifest.version !== undefined && typeof manifest.version !== "string") throw new Error("插件版本无效");
+  if (manifest.frames !== undefined && !["main", "all"].includes(manifest.frames)) {
+    throw new Error("frames 必须是 main 或 all");
+  }
+  const { dependencies = [], injects = {} } = manifest;
+  if (!Array.isArray(dependencies) || !dependencies.every(isValidPluginId)) {
+    throw new Error("manifest.json 中的 dependencies 必须是有效插件 ID 组成的数组");
+  }
+  if (!injects || typeof injects !== "object" || Array.isArray(injects)) {
+    throw new Error("manifest.json 中的 injects 必须是对象");
+  }
+  function file(value, field) {
+    const resolved = safeFile(resolveSafePluginSubpath(pluginPath, value));
+    if (!resolved) throw new Error(`manifest.json 的 ${field} 文件不存在或路径非法`);
+    return resolved;
+  }
 
-  return {
+  const paths = {};
+  for (const key of ["main", "preload", "renderer"]) {
+    paths[key] = injects[key] === undefined ? null : file(injects[key], "injects." + key);
+  }
+  for (const key of ["documentStart", "pageScripts"]) {
+    const files = injects[key] === undefined ? [] : injects[key];
+    if (!Array.isArray(files)) throw new Error(`injects.${key} 必须是数组`);
+    paths[key] = files.map(value => file(value, "injects." + key));
+  }
+  let defaults = {};
+  if (manifest.defaults !== undefined) {
+    defaults = JSON.parse(fs.readFileSync(file(manifest.defaults, "defaults"), "utf8"));
+    if (!defaults || typeof defaults !== "object" || Array.isArray(defaults)) {
+      throw new Error("插件默认配置必须是 JSON 对象");
+    }
+  }
+  let assets = null;
+  if (manifest.assets !== undefined) {
+    assets = resolveSafePluginSubpath(pluginPath, manifest.assets);
+    if (!assets || !fs.existsSync(assets) || !fs.statSync(assets).isDirectory()) {
+      throw new Error("插件 assets 目录不存在或路径非法");
+    }
+  }
+  return { defaults, assets, injects: paths };
+}
+
+function buildPluginEntry(pluginPath, manifest, source) {
+  const entry = {
     manifest,
+    manifestError: null,
     source,
     overridesBuiltin: false,
     installSource: source === "user" ? readPluginSourceMeta(pluginPath) : null,
     path: {
       plugin: pluginPath,
-      data: path.join(BiliLoader.path.data, pluginId),
-      assets: assetsDir && fs.existsSync(assetsDir) ? assetsDir : null,
-      injects: {
-        main: safeFile(resolveSafePluginSubpath(pluginPath, injects.main)),
-        preload: safeFile(resolveSafePluginSubpath(pluginPath, injects.preload)),
-        renderer: safeFile(resolveSafePluginSubpath(pluginPath, injects.renderer)),
-        pageScripts: (Array.isArray(injects.pageScripts) ? injects.pageScripts : [])
-          .map(p => safeFile(resolveSafePluginSubpath(pluginPath, p)))
-          .filter(Boolean),
-      }
-    }
+      data: path.join(BiliLoader.path.data, manifest.id),
+    },
   };
+  try {
+    const files = readPluginFiles(pluginPath, manifest);
+    entry.defaults = files.defaults;
+    entry.path.injects = files.injects;
+    entry.path.assets = files.assets;
+  } catch (error) {
+    entry.manifestError = error.message;
+    if (typeof manifest.name !== "string") manifest.name = manifest.id;
+  }
+  return entry;
+}
+
+function pendingChanges() {
+  const changes = new Map();
+  if (!fs.existsSync(BiliLoader.path.plugins)) return changes;
+  for (const entry of fs.readdirSync(BiliLoader.path.plugins, { withFileTypes: true })) {
+    if (!entry.isDirectory() || !entry.name.startsWith(".pending-")) continue;
+    const id = entry.name.slice(".pending-".length);
+    if (!isValidPluginId(id)) continue;
+    const dir = path.join(BiliLoader.path.plugins, entry.name);
+    const install = resolveSafePluginSubpath(dir, "package");
+    const removal = safeFile(resolveSafePluginSubpath(dir, "remove.json"));
+    if (install && fs.existsSync(install) && getPluginManifest(install)?.id === id) {
+      changes.set(id, { dir, install });
+    } else if (removal) {
+      changes.set(id, { dir, removal });
+    }
+  }
+  return changes;
 }
 
 // 扫描所有已安装插件（profile 用户插件优先于内置插件）
-function scanAllPlugins() {
+function scanAllPlugins(includePending = true) {
+  const pending = includePending ? pendingChanges() : new Map();
   const plugins = Object.create(null);
   const builtinIds = new Set();
 
@@ -139,7 +204,13 @@ function scanAllPlugins() {
 
   for (const { dir, source } of sources) {
     if (!dir) continue;
-    for (const pluginPath of getPluginPaths(dir)) {
+    const paths = getPluginPaths(dir);
+    if (source === "user") {
+      for (const change of pending.values()) {
+        if (change.install) paths.push(change.install);
+      }
+    }
+    for (const pluginPath of paths) {
       const manifest = getPluginManifest(pluginPath);
       if (!manifest || !isValidPluginId(manifest.id)) continue;
 
@@ -147,6 +218,8 @@ function scanAllPlugins() {
         builtinIds.add(manifest.id);
         plugins[manifest.id] = buildPluginEntry(pluginPath, manifest, "builtin");
       } else {
+        const change = pending.get(manifest.id);
+        if (change && pluginPath !== change.install) continue;
         const entry = buildPluginEntry(pluginPath, manifest, "user");
         if (builtinIds.has(manifest.id)) {
           entry.overridesBuiltin = true;
@@ -159,37 +232,40 @@ function scanAllPlugins() {
   return plugins;
 }
 
-// 获取所有待加载插件信息（按依赖拓扑排序，排除已禁用插件）
-function getPlugins(disabledSet = new Set()) {
-  const allPlugins = scanAllPlugins();
-  const enabledPlugins = Object.create(null);
-
-  for (const [id, plugin] of Object.entries(allPlugins)) {
-    if (disabledSet.has(id)) {
-      log("跳过已禁用插件:", plugin.manifest.name || id);
-      continue;
-    }
-    log("发现插件:", plugin.manifest.name || id);
-    enabledPlugins[id] = plugin;
-  }
-
-  // 按依赖关系排序（拓扑排序）
-  const sorted = Object.create(null);
+// 顺序单独保存，数字形式的插件 ID 在对象中会被重新排序。
+function resolveDependencies(plugins, disabled) {
+  const order = [];
+  const errors = new Map();
+  const visiting = new Set();
   const visited = new Set();
 
   function visit(id) {
-    if (visited.has(id)) return;
-    visited.add(id);
-    const deps = enabledPlugins[id]?.manifest?.dependencies || [];
-    for (const dep of deps) {
-      if (Object.hasOwn(enabledPlugins, dep)) visit(dep);
-      else log(`插件 ${id} 依赖 ${dep} 未找到`);
+    const plugin = plugins[id];
+    if (!plugin || disabled.has(id)) return false;
+    if (visited.has(id)) return !errors.has(id);
+    if (visiting.has(id)) {
+      const chain = [...visiting];
+      const cycle = chain.slice(chain.indexOf(id));
+      const message = "循环依赖：" + [...cycle, id].join(" → ");
+      for (const member of cycle) errors.set(member, message);
+      return false;
     }
-    sorted[id] = enabledPlugins[id];
+    visiting.add(id);
+    if (plugin.manifestError) {
+      errors.set(id, plugin.manifestError);
+    } else {
+      const missing = (plugin.manifest.dependencies || []).filter(dep => !visit(dep));
+      if (missing.length && !errors.has(id)) errors.set(id, "依赖不可用：" + missing.join("、"));
+    }
+    visiting.delete(id);
+    visited.add(id);
+    if (errors.has(id)) return false;
+    order.push(id);
+    return true;
   }
 
-  for (const id of Object.keys(enabledPlugins)) visit(id);
-  return sorted;
+  for (const id of Object.keys(plugins)) visit(id);
+  return { order, errors };
 }
 
 const earlyScripts = [];
@@ -200,17 +276,20 @@ ipcMain.on("BiliLoader.documentStart", event => {
     event.returnValue = [];
     return;
   }
-  event.returnValue = earlyScripts.map(script => ({
+  event.returnValue = earlyScripts.filter(script => !BiliLoader.pluginErrors[script.id]).map(script => ({
     ...script, config: BiliLoader.api.readConfig(script.id),
   }));
 });
 
 ipcMain.on("BiliLoader.getPageScripts", event => {
-  if (!isTrustedMainFrame(event) && !isBilibiliWebUrl(event.senderFrame?.url)) {
+  const client = isTrustedMainFrame(event);
+  if (!client && !isBilibiliWebUrl(event.senderFrame?.url)) {
     event.returnValue = [];
     return;
   }
-  event.returnValue = pageScriptEntries.map(script => ({
+  event.returnValue = pageScriptEntries.filter(({ id }) =>
+    !BiliLoader.pluginErrors[id] && (client || BiliLoader.plugins[id].manifest.frames !== "main")
+  ).map(script => ({
     ...script, config: BiliLoader.api.readConfig(script.id),
   }));
 });
@@ -226,52 +305,36 @@ function loadPluginsIfEnabled() {
 
   log("开始加载插件...");
   const disabledSet = new Set(Array.isArray(globalConfig.disabledPlugins) ? globalConfig.disabledPlugins : []);
-  const plugins = getPlugins(disabledSet);
+  const scanned = scanAllPlugins(false);
+  const { order, errors } = resolveDependencies(scanned, disabledSet);
+  for (const [id, error] of errors) log("跳过异常插件:", id, error);
 
-  if (Object.keys(plugins).length === 0) {
-    log("没有可用插件");
-    return;
-  }
-
-  BiliLoader.plugins = plugins;
-  // 在主进程缓存首屏脚本，页面启动时只需同步获取一次脚本和当前配置。
-  for (const [id, plugin] of Object.entries(plugins)) {
-    const scripts = plugin.manifest.injects?.documentStart;
-    if (scripts?.length) {
-      try {
-        const sources = scripts.map(file => {
-          const safe = resolveSafePluginSubpath(plugin.path.plugin, file);
-          if (!safe) throw new Error(`首屏脚本路径非法: ${file}`);
-          return fs.readFileSync(safe, "utf8");
-        });
-        earlyScripts.push({ id, sources });
-      } catch (error) {
-        log(`插件 ${id} 首屏脚本读取失败: ${error.message}`);
-        BiliLoader.pluginErrors[id] = error.message;
-      }
-    }
-
-    const pageScripts = plugin.manifest.injects?.pageScripts;
-    if (pageScripts?.length) {
-      try {
-        const sources = pageScripts.map(file => {
-          const safe = resolveSafePluginSubpath(plugin.path.plugin, file);
-          if (!safe) throw new Error(`页面脚本路径非法: ${file}`);
-          return fs.readFileSync(safe, "utf8");
-        });
-        pageScriptEntries.push({ id, sources });
-      } catch (error) {
-        log(`插件 ${id} 页面脚本读取失败: ${error.message}`);
-        BiliLoader.pluginErrors[id] = error.message;
-      }
+  for (const id of order) {
+    const plugin = scanned[id];
+    try {
+      const failed = plugin.manifest.dependencies?.find(dep => !BiliLoader.plugins[dep]);
+      if (failed) throw new Error("依赖加载失败：" + failed);
+      const scripts = plugin.path.injects;
+      const first = scripts.documentStart.map(file => fs.readFileSync(file, "utf8"));
+      const page = scripts.pageScripts.map(file => fs.readFileSync(file, "utf8"));
+      if (first.length) earlyScripts.push({ id, sources: first });
+      if (page.length) pageScriptEntries.push({ id, sources: page });
+      BiliLoader.plugins[id] = plugin;
+      BiliLoader.pluginOrder.push(id);
+    } catch (error) {
+      log("插件加载失败:", id, error.message);
+      BiliLoader.pluginErrors[id] = error.message;
     }
   }
-  log(`插件加载完成，共 ${Object.keys(plugins).length} 个插件`);
+  log(`插件加载完成，共 ${BiliLoader.pluginOrder.length} 个插件`);
 }
 
 module.exports = {
   SOURCE_META_FILE,
   isValidPluginId,
+  readPluginFiles,
+  resolveDependencies,
+  pendingChanges,
   resolveSafePluginSubpath,
   getPluginManifest,
   scanAllPlugins,

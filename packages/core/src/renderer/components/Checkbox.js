@@ -42,7 +42,7 @@ export class Checkbox extends BaseComponent {
           size: size !== CheckboxSize.MD ? size : undefined,
           theme: color !== CheckboxColor.BLUE ? color : undefined,
           modelValue: val.value,
-          "onUpdate:modelValue": (v) => { val.value = v; onChange(v); },
+          "onUpdate:modelValue": (v) => this._changeValue(v, onChange),
         });
       }
     };

@@ -4,7 +4,6 @@ const os = require("os");
 const https = require("https");
 const crypto = require("crypto");
 const log = require("./clientLog.js");
-const { isPathWithin } = require("./security.js");
 const { extractZipSafely, validateDirectoryTree } = require("./zip.js");
 
 const GITHUB_REPO = "JoinChang/BiliLoader";
@@ -328,8 +327,12 @@ function downloadViaNode(url, dest, emitProgress, redirects = 0) {
     }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume();
-        const nextUrl = new URL(res.headers.location, parsed).toString();
-        downloadViaNode(nextUrl, dest, emitProgress, redirects + 1).then((r) => finish(null, r), finish);
+        try {
+          const nextUrl = new URL(res.headers.location, parsed).toString();
+          downloadViaNode(nextUrl, dest, emitProgress, redirects + 1).then((r) => finish(null, r), finish);
+        } catch (error) {
+          finish(error);
+        }
         return;
       }
       if (res.statusCode !== 200) {
@@ -487,8 +490,12 @@ function fetchTextViaNode(url, headers = {}, redirects = 0) {
     }, (res) => {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume();
-        const nextUrl = new URL(res.headers.location, parsed).toString();
-        fetchTextViaNode(nextUrl, headers, redirects + 1).then((r) => finish(null, r), finish);
+        try {
+          const nextUrl = new URL(res.headers.location, parsed).toString();
+          fetchTextViaNode(nextUrl, headers, redirects + 1).then((r) => finish(null, r), finish);
+        } catch (error) {
+          finish(error);
+        }
         return;
       }
       const statusCode = res.statusCode;
@@ -809,40 +816,74 @@ function locateUpdateRoot(extractDir) {
   throw new Error("更新包缺少有效的 BiliLoader 核心文件");
 }
 
-function syncDirectoryPreserving(srcDir, destDir) {
-  fs.mkdirSync(destDir, { recursive: true });
-  const srcEntries = new Map(
-    fs.readdirSync(srcDir, { withFileTypes: true })
-      .filter((entry) => !PRESERVE_NAMES.has(entry.name) && entry.name !== PENDING_MANIFEST_FILE)
-      .map((entry) => [entry.name, entry])
-  );
+function cleanupUpdateDir(dir) {
+  if (!dir) return;
+  try {
+    fs.rmSync(dir, { recursive: true, force: true });
+  } catch (error) {
+    console.error(`[BiliLoader] 清理更新目录失败 ${dir}:`, error.message);
+  }
+}
 
-  for (const existing of fs.readdirSync(destDir, { withFileTypes: true })) {
-    if (PRESERVE_NAMES.has(existing.name)) continue;
-    if (!srcEntries.has(existing.name)) {
-      fs.rmSync(path.join(destDir, existing.name), { recursive: true, force: true });
+// 将原文件改名备份在同一文件系统，失败时按相反顺序恢复。
+function syncUpdateFiles(pendingDir, home, backupDir, changes) {
+  function backup(target, exists) {
+    let saved = null;
+    if (exists) {
+      saved = path.join(backupDir, path.relative(home, target));
+      fs.mkdirSync(path.dirname(saved), { recursive: true });
+      fs.renameSync(target, saved);
+    }
+    changes.push({ target, saved });
+  }
+
+  function sync(src, dest) {
+    const entries = fs.readdirSync(src, { withFileTypes: true });
+    // 根目录及 packages 只更新包内提供的项目，保留 packages/mcp 等同级目录。
+    if (dest !== home && dest !== path.join(home, "packages")) {
+      const names = new Set(entries.map(entry => entry.name));
+      for (const name of fs.readdirSync(dest)) {
+        if (!PRESERVE_NAMES.has(name) && !names.has(name)) backup(path.join(dest, name), true);
+      }
+    }
+    for (const entry of entries) {
+      const name = entry.name;
+      if (dest === home && !ALLOWED_UPDATE_TOP_ENTRIES.has(name)) continue;
+      if (PRESERVE_NAMES.has(name) || name === PENDING_MANIFEST_FILE) continue;
+      const source = path.join(src, name);
+      const target = path.join(dest, name);
+      const existing = fs.lstatSync(target, { throwIfNoEntry: false });
+      if (entry.isSymbolicLink() || existing?.isSymbolicLink()) {
+        throw new Error(`拒绝同步符号链接: ${target}`);
+      }
+      if (entry.isDirectory()) {
+        if (!existing?.isDirectory()) {
+          backup(target, Boolean(existing));
+          fs.mkdirSync(target);
+        }
+        sync(source, target);
+      } else {
+        backup(target, Boolean(existing));
+        fs.cpSync(source, target);
+      }
     }
   }
 
-  for (const [name, entry] of srcEntries) {
-    const srcPath = path.join(srcDir, name);
-    const destPath = path.join(destDir, name);
-    const srcStat = fs.lstatSync(srcPath);
-    if (srcStat.isSymbolicLink()) {
-      throw new Error(`不允许同步符号链接: ${srcPath}`);
-    }
-    if (srcStat.isDirectory()) {
-      if (fs.existsSync(destPath) && !fs.lstatSync(destPath).isDirectory()) {
-        fs.rmSync(destPath, { force: true });
-      }
-      syncDirectoryPreserving(srcPath, destPath);
-    } else {
-      if (fs.existsSync(destPath) && fs.lstatSync(destPath).isDirectory()) {
-        fs.rmSync(destPath, { recursive: true, force: true });
-      }
-      fs.cpSync(srcPath, destPath);
+  sync(pendingDir, home);
+}
+
+function rollbackUpdate(changes) {
+  let restored = true;
+  for (const { target, saved } of changes.reverse()) {
+    try {
+      fs.rmSync(target, { recursive: true, force: true });
+      if (saved) fs.renameSync(saved, target);
+    } catch (error) {
+      restored = false;
+      console.error(`[BiliLoader] 恢复文件失败 ${target}:`, error.message);
     }
   }
+  return restored;
 }
 
 /**
@@ -857,14 +898,14 @@ async function updateBiliLoader(zipUrl, onProgress = null) {
   if (updateInProgress) {
     throw new Error("更新正在下载中，请稍候");
   }
-  updateInProgress = true;
-
   const emitProgress = createProgressReporter(onProgress);
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bililoader-update-"));
-  const zipPath = path.join(tmpDir, "update.zip");
-  const pendingDir = path.join(BiliLoader.path.profile, "pending-update");
-
+  let tmpDir;
+  let stagingPending;
+  updateInProgress = true;
   try {
+    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bililoader-update-"));
+    const zipPath = path.join(tmpDir, "update.zip");
+    const pendingDir = path.join(BiliLoader.path.profile, "pending-update");
     log.info("[BiliLoader] 下载更新:", zipUrl);
     emitProgress({ phase: "downloading", receivedBytes: 0, totalBytes: 0, percent: null }, true);
     const stats = await download(zipUrl, zipPath, emitProgress);
@@ -887,13 +928,20 @@ async function updateBiliLoader(zipUrl, onProgress = null) {
     validateExtractedTree(extractDir);
 
     const sourceDir = locateUpdateRoot(extractDir);
-    const stagingPending = `${pendingDir}.staging`;
-    fs.rmSync(stagingPending, { recursive: true, force: true });
+    stagingPending = fs.mkdtempSync(`${pendingDir}.staging-`);
     fs.cpSync(sourceDir, stagingPending, { recursive: true });
     validateExtractedTree(stagingPending);
     writePendingManifest(stagingPending, { tagName: verifiedTarget.tagName, zipSha256 });
-    fs.rmSync(pendingDir, { recursive: true, force: true });
-    fs.renameSync(stagingPending, pendingDir);
+    const previous = fs.existsSync(pendingDir) ? `${stagingPending}.previous` : null;
+    if (previous) fs.renameSync(pendingDir, previous);
+    try {
+      fs.renameSync(stagingPending, pendingDir);
+      stagingPending = null;
+    } catch (error) {
+      if (previous) fs.renameSync(previous, pendingDir);
+      throw error;
+    }
+    cleanupUpdateDir(previous);
 
     emitProgress({
       phase: "ready",
@@ -908,7 +956,8 @@ async function updateBiliLoader(zipUrl, onProgress = null) {
     throw err;
   } finally {
     updateInProgress = false;
-    fs.rmSync(tmpDir, { recursive: true, force: true });
+    cleanupUpdateDir(stagingPending);
+    cleanupUpdateDir(tmpDir);
   }
 }
 
@@ -919,65 +968,48 @@ function applyPendingUpdate(profilePath, homePath) {
   const pendingDir = path.join(profilePath, "pending-update");
   if (!fs.existsSync(pendingDir)) return false;
 
+  // 多个实例可能同时启动。先移出公共暂存路径，保证校验、复制和清理使用同一份包。
+  const applyingDir = `${pendingDir}.applying-${process.pid}`;
   try {
-    const resolvedHome = path.resolve(homePath);
-    if (fs.lstatSync(pendingDir).isSymbolicLink()) {
-      throw new Error("待应用更新目录不能是符号链接");
-    }
-    validateExtractedTree(pendingDir);
-    verifyPendingManifest(pendingDir);
-
-    for (const entry of fs.readdirSync(pendingDir, { withFileTypes: true })) {
-      if (PRESERVE_NAMES.has(entry.name) || entry.name === PENDING_MANIFEST_FILE) continue;
-      if (!ALLOWED_UPDATE_TOP_ENTRIES.has(entry.name)) continue;
-      const src = path.join(pendingDir, entry.name);
-      const dest = path.resolve(resolvedHome, entry.name);
-      if (!isPathWithin(dest, resolvedHome) || dest === resolvedHome) continue;
-      const srcStat = fs.lstatSync(src);
-      if (srcStat.isSymbolicLink()) {
-        throw new Error(`不允许同步符号链接: ${src}`);
-      }
-
-      if (entry.name === "packages" && srcStat.isDirectory()) {
-        // 仅同步更新包内包含的子包，避免误删开发环境的同级子包（如 packages/mcp）
-        fs.mkdirSync(dest, { recursive: true });
-        for (const sub of fs.readdirSync(src, { withFileTypes: true })) {
-          if (PRESERVE_NAMES.has(sub.name)) continue;
-          const subSrc = path.join(src, sub.name);
-          const subDest = path.resolve(dest, sub.name);
-          if (!isPathWithin(subDest, dest) || subDest === dest) continue;
-          const subStat = fs.lstatSync(subSrc);
-          if (subStat.isSymbolicLink()) {
-            throw new Error(`不允许同步符号链接: ${subSrc}`);
-          }
-          if (subStat.isDirectory()) {
-            syncDirectoryPreserving(subSrc, subDest);
-          } else {
-            fs.cpSync(subSrc, subDest);
-          }
-        }
-      } else if (srcStat.isDirectory()) {
-        syncDirectoryPreserving(src, dest);
-      } else {
-        if (fs.existsSync(dest) && fs.lstatSync(dest).isDirectory()) {
-          fs.rmSync(dest, { recursive: true, force: true });
-        }
-        fs.cpSync(src, dest);
-      }
-    }
-
-    fs.rmSync(pendingDir, { recursive: true, force: true });
-    console.log("[BiliLoader] 更新已应用");
-    return true;
-  } catch (e) {
-    console.error("[BiliLoader] 应用更新失败:", e.message);
-    try {
-      if (!fs.lstatSync(pendingDir).isSymbolicLink()) {
-        fs.rmSync(pendingDir, { recursive: true, force: true });
-      }
-    } catch {}
+    fs.renameSync(pendingDir, applyingDir);
+  } catch (error) {
+    if (error.code !== "ENOENT") console.error("[BiliLoader] 无法读取待应用更新:", error.message);
     return false;
   }
+
+  const home = path.resolve(homePath);
+  const changes = [];
+  let backupDir;
+  try {
+    if (fs.lstatSync(applyingDir).isSymbolicLink()) {
+      throw new Error("待应用更新目录不能是符号链接");
+    }
+    validateExtractedTree(applyingDir);
+    verifyPendingManifest(applyingDir);
+    backupDir = fs.mkdtempSync(path.join(home, ".bililoader-backup-"));
+    syncUpdateFiles(applyingDir, home, backupDir, changes);
+  } catch (error) {
+    console.error("[BiliLoader] 应用更新失败:", error.message);
+    if (!rollbackUpdate(changes)) {
+      throw new Error(`更新回滚未完成，原文件备份位于 ${backupDir}`);
+    }
+    cleanupUpdateDir(backupDir);
+    // 校验失败的包直接丢弃。文件占用等错误可在下次启动重试，优先保留新下载的包。
+    if ((!backupDir && !error.code) || fs.existsSync(pendingDir)) {
+      cleanupUpdateDir(applyingDir);
+    } else {
+      try {
+        fs.renameSync(applyingDir, pendingDir);
+      } catch (restoreError) {
+        console.error(`[BiliLoader] 恢复暂存包失败，已保留在 ${applyingDir}:`, restoreError.message);
+      }
+    }
+    return false;
+  }
+  cleanupUpdateDir(backupDir);
+  cleanupUpdateDir(applyingDir);
+  console.log("[BiliLoader] 更新已应用");
+  return true;
 }
 
 module.exports = {

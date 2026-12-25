@@ -1,50 +1,127 @@
+const { app, ipcMain } = require("electron");
 const log = require("../init/clientLog.js");
+const { assertTrustedMainFrame } = require("../init/security.js");
+const webRequest = require("../hooks/webRequest.js");
+const { onConfigChange } = require("../init/config.js");
+
+function createContext(pluginId) {
+  const cleanups = new Set();
+  const channel = "BiliLoader.plugin." + pluginId;
+  const methods = new Map();
+  const readConfig = () => BiliLoader.api.readConfig(pluginId);
+  const ctx = {
+    pluginId,
+    manifest: BiliLoader.plugins[pluginId].manifest,
+    readConfig,
+    config: {
+      get: key => readConfig()[key],
+      set: (key, value) => BiliLoader.api.patchConfig(pluginId, { [key]: value }),
+      patch: changes => BiliLoader.api.patchConfig(pluginId, changes),
+      onChange(listener) {
+        const unsubscribe = onConfigChange(pluginId, listener);
+        cleanups.add(unsubscribe);
+        return () => {
+          cleanups.delete(unsubscribe);
+          unsubscribe();
+        };
+      },
+    },
+    webRequest: {
+      addRule(rule) {
+        const remove = webRequest.addRule(pluginId, rule, ctx.config);
+        cleanups.add(remove);
+        return () => {
+          cleanups.delete(remove);
+          remove();
+        };
+      },
+    },
+    ipc: {
+      handle(method, handler) {
+        if (methods.has(method)) throw new Error("重复注册插件方法：" + method);
+        if (!methods.size) {
+          ipcMain.handle(channel, (event, name, ...args) => {
+            assertTrustedMainFrame(event, channel);
+            const fn = methods.get(name);
+            if (!fn) throw new Error("未知插件方法：" + name);
+            return fn(...args);
+          });
+          cleanups.add(() => ipcMain.removeHandler(channel));
+        }
+        methods.set(method, handler);
+      },
+    },
+    onDispose(cleanup) { cleanups.add(cleanup); },
+  };
+  return {
+    ctx,
+    dispose() {
+      for (const cleanup of [...cleanups].reverse()) {
+        try { cleanup(); } catch (error) {
+          log.error(`[BiliLoader] 清理插件 ${pluginId} 失败`, error);
+        }
+      }
+      cleanups.clear();
+    },
+  };
+}
 
 exports.PluginMainLoader = class {
   constructor() {
-    this.pluginExports = {};
+    this.pluginExports = Object.create(null);
+    this.contexts = new Map();
   }
 
   initialize() {
-    const plugins = BiliLoader.plugins || {};
-
-    for (const pluginId in plugins) {
-      const plugin = plugins[pluginId];
-      const mainPath = plugin.path?.injects?.main;
-      if (!mainPath) continue;
-
+    for (const id of BiliLoader.pluginOrder) {
+      const plugin = BiliLoader.plugins[id];
+      const failed = plugin.manifest.dependencies?.find(dep => BiliLoader.pluginErrors[dep]);
+      if (failed) {
+        BiliLoader.pluginErrors[id] = "依赖加载失败：" + failed;
+        continue;
+      }
+      const main = plugin.path.injects.main;
+      if (!main) continue;
+      const context = createContext(id);
       try {
-        const exports = require(mainPath);
-        if (typeof exports === "object" && exports !== null) {
-          this.pluginExports[pluginId] = exports;
-        } else {
-          log.warn(`[BiliLoader] 插件 ${pluginId} 主脚本未正确导出对象`);
-        }
-      } catch (e) {
-        log.error(`[BiliLoader] 插件 ${pluginId} 主脚本加载失败：`, e);
-        if (BiliLoader.pluginErrors) {
-          BiliLoader.pluginErrors[pluginId] = e.message || String(e);
-        }
+        const entry = require(main);
+        if (!entry || typeof entry !== "object") throw new Error("主脚本必须导出对象");
+        this.pluginExports[id] = entry;
+        this.contexts.set(id, context);
+        this._invoke(id, "onActivate");
+      } catch (error) {
+        context.dispose();
+        this.contexts.delete(id);
+        delete this.pluginExports[id];
+        this._report(id, "initialize", error);
       }
     }
-  }
-
-  _getContext(pluginId) {
-    return {
-      pluginId,
-      readConfig: () => BiliLoader.api.readConfig(pluginId),
-    };
-  }
-
-  _callPluginHook(hookName, target) {
-    for (const pluginId in this.pluginExports) {
-      const plugin = this.pluginExports[pluginId];
-      if (typeof plugin[hookName] === "function") {
-        try {
-          plugin[hookName](target, this._getContext(pluginId));
-        } catch (e) {
-          log.error(`[BiliLoader] 插件 ${pluginId} 的 ${hookName} 执行出错：`, e);
+    app.once("will-quit", () => {
+      for (const [id, context] of [...this.contexts].reverse()) {
+        try { this._invoke(id, "onDeactivate"); } catch (error) {
+          this._report(id, "onDeactivate", error);
         }
+        context.dispose();
+      }
+    });
+  }
+
+  _report(id, hook, error) {
+    BiliLoader.pluginErrors[id] = hook + "：" + (error?.message || String(error));
+    log.error(`[BiliLoader] 插件 ${id} 的 ${hook} 执行失败`, error);
+  }
+
+  _invoke(id, hook, ...args) {
+    const plugin = this.pluginExports[id];
+    const result = plugin[hook]?.(...args, this.contexts.get(id).ctx);
+    // 窗口构造和客户端启动均为同步入口，不能等待插件的后台工作。
+    if (result?.then) Promise.resolve(result).catch(error => this._report(id, hook, error));
+  }
+
+  _callPluginHook(hook, target) {
+    for (const id of this.contexts.keys()) {
+      try { this._invoke(id, hook, target); } catch (error) {
+        this._report(id, hook, error);
       }
     }
   }
@@ -54,6 +131,11 @@ exports.PluginMainLoader = class {
   }
 
   onBrowserWindowCreated(window) {
+    try {
+      webRequest.observeSession(window.webContents.session);
+    } catch (error) {
+      log.error("[BiliLoader] 注册会话网络规则失败", error);
+    }
     this._callPluginHook("onBrowserWindowCreated", window);
   }
-}
+};

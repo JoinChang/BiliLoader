@@ -1,6 +1,5 @@
 const https = require("https");
 const { getWbiKeys, signWbi } = require("./wbi.js");
-const router = require("../web_request_router/main.js");
 
 const FAKE_ROOM_ID = "273022";
 
@@ -32,18 +31,15 @@ async function getAnonDanmuToken(roomId, session) {
   });
 }
 
-let heartbeatRuleAdded = false;
+exports.registerRule = ({ webRequest, config }) => {
+  webRequest.addRule({
+    enabled: () => !!config.get("stealth-live"),
+    patterns: ["*://live-trace.bilibili.com/xlive/data-interface/v1/x25Kn/X*"],
+    handler: () => ({ redirectURL: "data:application/json,%7B%22code%22%3A0%7D" }),
+  });
+};
 
 exports.register = (window, isEnabled) => {
-  // 阻止心跳上报
-  if (!heartbeatRuleAdded) {
-    heartbeatRuleAdded = true;
-    router.addRule({
-      patterns: ["*://live-trace.bilibili.com/xlive/data-interface/v1/x25Kn/X*"],
-      handler: () => isEnabled() ? { redirectURL: "data:application/json,%7B%22code%22%3A0%7D" } : undefined,
-    });
-  }
-
   if (!isEnabled()) return;
 
   const winSession = window.webContents.session;
@@ -56,7 +52,7 @@ exports.register = (window, isEnabled) => {
   // 预获取 token
   let cachedToken = null;
   wc.on("did-start-navigation", (_, url) => {
-    if (!url.includes("live.bilibili.com")) return;
+    if (!isEnabled() || !url.includes("live.bilibili.com")) return;
     const roomMatch = url.match(/\/(\d+)/);
     if (roomMatch) {
       getAnonDanmuToken(roomMatch[1], winSession).then((token) => {
@@ -67,7 +63,7 @@ exports.register = (window, isEnabled) => {
 
   // iframe 加载完成后注入 token + style
   wc.on("did-frame-finish-load", () => {
-    if (!wc.getURL().includes("live.bilibili.com")) return;
+    if (!isEnabled() || !wc.getURL().includes("live.bilibili.com")) return;
     try {
       wc.mainFrame.framesInSubtree.forEach((frame) => {
         if (!frame.url.includes("live.bilibili.com")) return;
@@ -127,7 +123,7 @@ exports.register = (window, isEnabled) => {
 
   // 入场请求 room_id 替换（CDP Fetch）
   wc.on("did-start-loading", () => {
-    if (!wc.getURL().includes("live.bilibili.com")) return;
+    if (!isEnabled() || !wc.getURL().includes("live.bilibili.com")) return;
     try {
       const dbg = wc.debugger;
       if (!dbg.isAttached()) dbg.attach("1.3");

@@ -1,0 +1,134 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "BiliLoader 插件清单",
+  "type": "object",
+  "required": ["id", "name"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "编辑器使用的 JSON Schema 地址或相对路径。"
+    },
+    "manifest_version": {
+      "description": "插件清单格式版本。",
+      "const": 1
+    },
+    "id": { "$ref": "#/definitions/pluginId" },
+    "type": {
+      "type": "string",
+      "description": "插件类型标记。",
+      "examples": ["extension"]
+    },
+    "name": {
+      "type": "string",
+      "pattern": "\\S",
+      "description": "插件管理中显示的名称。"
+    },
+    "version": {
+      "type": "string",
+      "description": "用于检查更新的插件版本。",
+      "examples": ["1.0.0"]
+    },
+    "description": { "type": "string", "description": "插件功能简介。" },
+    "author": {
+      "description": "作者名称，或带个人主页的作者信息。",
+      "oneOf": [
+        { "type": "string", "pattern": "\\S" },
+        {
+          "type": "object",
+          "required": ["name"],
+          "properties": {
+            "name": { "type": "string", "pattern": "\\S" },
+            "link": { "type": "string" },
+            "url": { "type": "string" }
+          }
+        }
+      ]
+    },
+    "homepage": { "type": "string", "description": "插件主页地址。" },
+    "repository": {
+      "description": "插件仓库地址。GitHub 仓库可用于检查更新。",
+      "oneOf": [
+        { "type": "string", "pattern": "\\S" },
+        {
+          "type": "object",
+          "anyOf": [{ "required": ["url"] }, { "required": ["repo"] }],
+          "properties": {
+            "url": { "type": "string", "pattern": "\\S" },
+            "repo": { "type": "string", "pattern": "\\S" }
+          }
+        }
+      ]
+    },
+    "dependencies": {
+      "description": "加载此插件前必须启用的插件 ID 列表。",
+      "type": "array",
+      "items": { "$ref": "#/definitions/pluginId" }
+    },
+    "defaults": {
+      "description": "跨进程共用的默认配置文件，内容为 JSON 对象。",
+      "allOf": [{ "$ref": "#/definitions/pluginPath" }],
+      "examples": ["./defaults.json"]
+    },
+    "assets": {
+      "description": "供 ctx.assets 访问的静态资源目录。",
+      "allOf": [{ "$ref": "#/definitions/pluginPath" }],
+      "examples": ["./assets"]
+    },
+    "frames": {
+      "description": "仅控制 pageScripts。main 只注入客户端主帧，all 还会注入哔哩哔哩网页帧。",
+      "enum": ["main", "all"],
+      "default": "all"
+    },
+    "injects": {
+      "description": "按运行环境声明入口，路径相对于插件目录。",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "main": {
+          "description": "Electron 主进程入口，具有 Node.js 权限。",
+          "allOf": [{ "$ref": "#/definitions/pluginPath" }]
+        },
+        "preload": {
+          "description": "预加载脚本入口。",
+          "allOf": [{ "$ref": "#/definitions/pluginPath" }]
+        },
+        "renderer": {
+          "description": "渲染进程入口。",
+          "allOf": [{ "$ref": "#/definitions/pluginPath" }]
+        },
+        "documentStart": {
+          "description": "在客户端主界面加载初期执行的脚本列表。",
+          "type": "array",
+          "items": { "$ref": "#/definitions/pluginPath" }
+        },
+        "pageScripts": {
+          "description": "注入页面的脚本列表，注入范围由顶层 frames 指定。",
+          "type": "array",
+          "items": { "$ref": "#/definitions/pluginPath" }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "pluginId": {
+      "description": "插件唯一 ID。以字母或数字开头，可包含点、下划线和连字符。",
+      "type": "string",
+      "maxLength": 128,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$",
+      "not": {
+        "anyOf": [
+          { "pattern": "\\.\\.|\\.$" },
+          { "pattern": "^(?:[Cc][Oo][Nn]|[Pp][Rr][Nn]|[Aa][Uu][Xx]|[Nn][Uu][Ll]|[Cc][Oo][Mm][1-9]|[Ll][Pp][Tt][1-9])(?:\\.|$)" },
+          { "enum": ["constructor", "prototype", "toString", "valueOf", "hasOwnProperty", "isPrototypeOf", "propertyIsEnumerable", "toLocaleString"] }
+        ]
+      }
+    },
+    "pluginPath": {
+      "type": "string",
+      "description": "相对于插件目录的路径。",
+      "pattern": "\\S",
+      "not": { "pattern": "^(?:[/\\\\]|[A-Za-z]:|\\.\\.(?:[/\\\\]|$))|\\u0000" }
+    }
+  }
+}

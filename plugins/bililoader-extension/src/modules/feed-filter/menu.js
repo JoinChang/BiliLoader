@@ -178,14 +178,10 @@ function createSubmenu(dropdown, info, config) {
   dropdown.appendChild(container);
 }
 
-let _menuObserver = null;
-
 export function installContextMenu(config) {
-  if (_menuObserver) _menuObserver.disconnect();
-
   injectStyles();
 
-  _menuObserver = new MutationObserver(() => {
+  const observer = new MutationObserver(() => {
     const dropdowns = document.querySelectorAll(`.more_dropdown--dropdown:not(.${SUBMENU_CLASS})`);
     for (const dropdown of dropdowns) {
       if (dropdown.style.display === 'none') continue;
@@ -197,10 +193,11 @@ export function installContextMenu(config) {
   });
 
   const target = document.querySelector('.scroll-content>.app_home--video') || document.body;
-  _menuObserver.observe(target, {
+  observer.observe(target, {
     childList: true,
     subtree: true,
     attributes: true,
     attributeFilter: ['style'],
   });
+  return () => observer.disconnect();
 }

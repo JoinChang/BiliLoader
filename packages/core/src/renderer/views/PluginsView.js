@@ -1,7 +1,7 @@
-import { ConfirmDialog, Toast } from "../components/index.js";
+import { rendererErrors } from "../../plugin_loader/renderer.js";
+import { Toast } from "../components/index.js";
 import { showPluginInstallDialog } from "./PluginInstallDialog.js";
-
-const SORT_ARROW_ICON = '<path fill="none" stroke-linejoin="round" stroke-linecap="round" stroke-width="145.067" stroke="currentColor" d="m341.333 170.667 341.334 341.332-341.334 341.335"></path>';
+import { renderDropdown } from "../components/Select.js";
 
 const INSTALLED_SORT_OPTIONS = [
   { label: "默认排序", value: "default" },
@@ -17,33 +17,6 @@ const REGISTRY_SORT_OPTIONS = [
   { label: "名称 Z-A", value: "name-desc" },
   { label: "可更新优先", value: "updatable-first" },
 ];
-
-function askOverwriteConfirm(message) {
-  return new Promise((resolve) => {
-    let settled = false;
-    const done = (confirmed) => {
-      if (settled) return;
-      settled = true;
-      resolve(confirmed);
-    };
-    const dialog = new ConfirmDialog({
-      title: "覆盖插件确认",
-      content: message,
-      confirmText: "继续安装",
-      cancelText: "取消",
-      width: 400,
-      danger: true,
-      onConfirm: () => done(true),
-      onCancel: () => done(false),
-    });
-    const origHide = dialog.hide.bind(dialog);
-    dialog.hide = () => {
-      origHide();
-      done(false);
-    };
-    dialog.show();
-  });
-}
 
 function toSafeHttpUrl(rawUrl) {
   if (typeof rawUrl !== "string" || !rawUrl.trim()) return null;
@@ -62,31 +35,6 @@ function compareNames(left, right) {
 function getInstalledTimestamp(plugin) {
   const ts = Date.parse(plugin.installSource?.installedAt || "");
   return Number.isNaN(ts) ? 0 : ts;
-}
-
-function isNewerVersion(current, latest) {
-  if (!current || !latest) return false;
-  const parse = (ver) => {
-    const cleaned = String(ver).trim().replace(/^v/i, "");
-    const [corePart, pre = ""] = cleaned.split("-", 2);
-    return {
-      core: corePart.split(".").map((seg) => {
-        const num = parseInt(seg, 10);
-        return Number.isNaN(num) ? 0 : num;
-      }),
-      pre,
-    };
-  };
-  const left = parse(current);
-  const right = parse(latest);
-  const len = Math.max(left.core.length, right.core.length);
-  for (let idx = 0; idx < len; idx++) {
-    const diff = (right.core[idx] || 0) - (left.core[idx] || 0);
-    if (diff !== 0) return diff > 0;
-  }
-  if (left.pre && !right.pre) return true;
-  if (!left.pre && right.pre) return false;
-  return right.pre.localeCompare(left.pre) > 0;
 }
 
 function showUninstallDialog(plugin, onConfirmed) {
@@ -237,7 +185,6 @@ export function mountPluginsView(container, { config }) {
   const { h, render, reactive } = Vue;
   const VButton = app.__vue_app__.component("VButton");
   const VCheckbox = app.__vue_app__.component("VCheckbox");
-  const VDropdown = app.__vue_app__.component("VDropdown");
   const VInput = app.__vue_app__.component("VInput");
 
   const savedRegistries = Array.isArray(config.get("pluginRegistries"))
@@ -310,9 +257,17 @@ export function mountPluginsView(container, { config }) {
       state.globalEnabled = data.globalEnabled;
       state.plugins = data.plugins.map((plugin) => ({
         ...plugin,
-        error: plugin.error || preloadErrors[plugin.id]?.message || null,
+        error: plugin.error || rendererErrors[plugin.id] || preloadErrors[plugin.id]?.message || null,
       }));
       state.error = null;
+      for (const [url, entry] of Object.entries(state.registryStates)) {
+        if (!entry.data || entry.loading) continue;
+        const stale = entry.data.plugins.some(item => {
+          const installed = state.plugins.find(p => p.id === item.id && !p.uninstalled);
+          return (installed?.version || null) !== item.currentVersion;
+        });
+        if (stale) loadRegistry(url);
+      }
     } catch (error) {
       state.error = error.message || String(error);
     } finally {
@@ -329,7 +284,7 @@ export function mountPluginsView(container, { config }) {
       state.globalEnabled = data.globalEnabled;
       state.plugins = data.plugins.map((item) => ({
         ...item,
-        error: item.error || preloadErrors[item.id]?.message || null,
+        error: item.error || rendererErrors[item.id] || preloadErrors[item.id]?.message || null,
       }));
     } catch (error) {
       Toast.show({ content: `切换失败：${error.message || error}`, duration: 3000 });
@@ -375,17 +330,17 @@ export function mountPluginsView(container, { config }) {
     try {
       const payload = updateInfo.registryUrl
         ? {
-            expectedId: plugin.id,
-            allowOverwrite: true,
             downloadUrl: updateInfo.downloadUrl,
             repository: updateInfo.repository,
             registryUrl: updateInfo.registryUrl,
           }
         : (updateInfo.source || updateInfo.downloadUrl);
-      const result = await BiliLoader.api.installPluginFromRemote(
-        payload,
-        { expectedId: plugin.id, allowOverwrite: true }
-      );
+      const result = await BiliLoader.api.installPluginFromRemote(payload, {
+        expectedId: plugin.id,
+        expectedVersion: updateInfo.latestVersion,
+        currentVersion: updateInfo.currentVersion,
+      });
+      if (result.canceled) return;
       const nextUpdates = { ...state.updates };
       delete nextUpdates[plugin.id];
       state.updates = nextUpdates;
@@ -489,8 +444,7 @@ export function mountPluginsView(container, { config }) {
         [normalizedUrl]: true,
       };
       if (!state.registries.includes(normalizedUrl)) {
-        state.registries = [...state.registries, normalizedUrl];
-        await config.set("pluginRegistries", state.registries);
+        if (!await config.set("pluginRegistries", [...state.registries, normalizedUrl])) return;
       }
       state.newRegistryInput = "";
       state.showAddRegistry = false;
@@ -502,14 +456,7 @@ export function mountPluginsView(container, { config }) {
   }
 
   async function handleRemoveRegistry(url) {
-    state.registries = state.registries.filter((item) => item !== url);
-    const nextStates = { ...state.registryStates };
-    delete nextStates[url];
-    state.registryStates = nextStates;
-    const nextExpanded = { ...state.expandedRegistries };
-    delete nextExpanded[url];
-    state.expandedRegistries = nextExpanded;
-    await config.set("pluginRegistries", state.registries);
+    await config.set("pluginRegistries", state.registries.filter((item) => item !== url));
   }
 
   function toggleRegistryExpanded(url) {
@@ -530,12 +477,11 @@ export function mountPluginsView(container, { config }) {
         repository: item.repository,
         registryUrl: item.registryUrl,
       };
-      let result = await BiliLoader.api.installPluginFromRemote(payload);
-      if (result?.requiresConfirm) {
-        const confirmed = await askOverwriteConfirm(result.confirmMessage);
-        if (!confirmed) return;
-        result = await BiliLoader.api.installPluginFromRemote(payload, { allowOverwrite: true });
-      }
+      const result = await BiliLoader.api.installPluginFromRemote(payload, {
+        expectedVersion: item.version,
+        currentVersion: item.currentVersion,
+      });
+      if (result.canceled) return;
       await refreshPlugins();
       Toast.show({ content: `已${result.updated ? "更新" : "安装"}「${result.name}」v${result.version}` });
     } catch (error) {
@@ -553,40 +499,11 @@ export function mountPluginsView(container, { config }) {
   }
 
   function renderSortDropdown({ value, options, onChange, title = "排序方式" }) {
-    const current = options.find((opt) => opt.value === value) || options[0];
-    return h(VDropdown, {
+    return renderDropdown({
+      value, options, onChange, title,
       placement: "bottom-end",
-      trigger: "click",
-      clickHide: true,
       offset: 8,
-    }, {
-      default: () => h("button", {
-        type: "button",
-        title,
-        class: "vui_button dropdown_select--button bl-plugins-sort-btn p_relative fs_4 text_ellipsis text_left",
-      }, [
-        current.label,
-        h("svg", {
-          xmlns: "http://www.w3.org/2000/svg",
-          viewBox: "0 0 1024 1024",
-          class: "dropdown_select--button--icon rotate_90 p_absolute",
-          innerHTML: SORT_ARROW_ICON,
-        }),
-      ]),
-      content: () => h("div", { class: "dropdown_select--content settings-dropdown" },
-        options.map((opt, idx) => h("div", {
-          key: opt.value,
-          class: [
-            "dropdown_select--option",
-            "cs_pointer",
-            opt.value === value && "is-active",
-            idx > 0 && "mt_xs",
-          ],
-          onClick: () => onChange(opt.value),
-        }, [
-          h("div", { class: "dropdown_select--option-title" }, opt.label),
-        ]))
-      ),
+      buttonClass: "bl-plugins-sort-btn",
     });
   }
 
@@ -656,7 +573,7 @@ export function mountPluginsView(container, { config }) {
 
   function getRegistryItemStatus(item, installedById) {
     const installed = item.id ? installedById[item.id] : null;
-    const hasUpdate = Boolean(installed && item.version && isNewerVersion(installed.version, item.version));
+    const hasUpdate = Boolean(installed && installed.version === item.currentVersion && item.hasUpdate);
     return { installed, hasUpdate };
   }
 
@@ -696,6 +613,10 @@ export function mountPluginsView(container, { config }) {
     const isUpdating = Boolean(state.updatingIds[plugin.id]);
     const isToggling = Boolean(state.togglingIds[plugin.id]);
     const metaParts = [plugin.id];
+    if (plugin.pendingRestart && plugin.loadedVersion && plugin.loadedVersion !== plugin.version) {
+      metaParts.push("运行中 v" + plugin.loadedVersion);
+    }
+    if (plugin.installSource?.pinnedRef) metaParts.push("固定版本 " + plugin.installSource.pinnedRef);
     if (plugin.author?.name) metaParts.push(plugin.author.name);
     if (plugin.installSource?.owner && plugin.installSource?.repo) {
       metaParts.push(`${plugin.installSource.owner}/${plugin.installSource.repo}`);
@@ -726,7 +647,7 @@ export function mountPluginsView(container, { config }) {
           h("span", { class: "bl-plugin-tag" }, formatSourceBadge(plugin)),
           plugin.uninstalled && h("span", { class: "bl-plugin-tag is-warn" }, "已卸载 · 重启生效"),
           !plugin.uninstalled && plugin.pendingRestart && h("span", { class: "bl-plugin-tag is-warn" }, "重启生效"),
-          plugin.error && h("span", { class: "bl-plugin-tag is-error" }, "加载失败"),
+          plugin.error && h("span", { class: "bl-plugin-tag is-error" }, plugin.blocked ? "无法启用" : "加载失败"),
         ]),
         plugin.description && h("p", { class: "bl-plugin-desc text2" }, plugin.description),
         h("div", { class: "bl-plugin-meta text3" }, [
@@ -737,7 +658,7 @@ export function mountPluginsView(container, { config }) {
             onClick: () => BiliLoader.api.openExternal(homepageUrl),
           }, "主页"),
         ]),
-        plugin.missingDependencies?.length > 0 && h("p", { class: "bl-plugin-notice is-warn" },
+        !plugin.error && plugin.missingDependencies?.length > 0 && h("p", { class: "bl-plugin-notice is-warn" },
           `缺少或已禁用依赖：${plugin.missingDependencies.join("、")}`),
         plugin.error && h("p", { class: "bl-plugin-notice is-error" },
           `加载错误：${plugin.error}`),
@@ -912,8 +833,7 @@ export function mountPluginsView(container, { config }) {
 
   function renderRegistryPluginRow(item, installedById) {
     const itemKey = `${item.registryUrl || ""}:${item.id || item.downloadUrl || item.repository || item.name}`;
-    const installed = item.id ? installedById[item.id] : null;
-    const hasUpdate = Boolean(installed && item.version && isNewerVersion(installed.version, item.version));
+    const { installed, hasUpdate } = getRegistryItemStatus(item, installedById);
     const isBusy = state.installingItemKey === (item.id || item.downloadUrl || item.repository || item.name);
     const actionText = isBusy
       ? "处理中..."

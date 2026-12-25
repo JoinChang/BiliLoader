@@ -30,6 +30,25 @@ export class BaseComponent {
         this._slots = {};
     }
 
+    async _changeValue(value, onChange) {
+        const previous = this.value.value;
+        this.setValue(value);
+        const revision = this._revision;
+        try {
+            const saved = await onChange(value);
+            if (saved === false && revision === this._revision) this.setValue(previous);
+            return saved;
+        } catch (error) {
+            if (revision === this._revision) this.setValue(previous);
+            throw error;
+        }
+    }
+
+    setValue(value) {
+        this._revision = (this._revision || 0) + 1;
+        this.value.value = value;
+    }
+
     // 初始化 Vue 组件
     _initVNode() {
         return Vue.createVNode(this._component, { ...this._props }, { ...this._slots });
@@ -45,13 +64,11 @@ export class BaseComponent {
             vnode = createVNode(this._wrapper_component, {}, [vnode]);
         }
 
-        vnode.props = mergeProps(vnode.props, {
-            class: (() => {
-                const target = document.createElement('div');
-                this._applyBaseStyles(target);
-                return target.className;
-            })(),
-        });
+        const target = document.createElement("div");
+        this._applyBaseStyles(target);
+        const props = { class: target.className };
+        if (target.style.length) props.style = target.style.cssText;
+        vnode.props = mergeProps(vnode.props, props);
 
         return vnode;
     }
@@ -66,10 +83,10 @@ export class BaseComponent {
 
         for (const [key, prefix] of Object.entries(classMap)) {
             const value = this._margin[key];
-            if (value && value !== Margin.NONE) {
-                target.classList.add(`${prefix}_${value}`);
-            } else if (typeof value === "number") {
+            if (typeof value === "number") {
                 target.style[key] = `${value}px`;
+            } else if (value && value !== Margin.NONE) {
+                target.classList.add(`${prefix}_${value}`);
             }
         }
     }

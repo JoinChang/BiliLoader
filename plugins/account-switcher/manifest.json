@@ -1,4 +1,5 @@
 {
+  "$schema": "https://raw.githubusercontent.com/JoinChang/BiliLoader/main/packages/core/src/plugin_loader/manifest.schema.json",
   "manifest_version": 1,
   "id": "account-switcher",
   "type": "extension",

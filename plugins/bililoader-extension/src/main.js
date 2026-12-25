@@ -1,7 +1,11 @@
 // 运行在 Electron 主进程下的插件入口
 const stealth = require("./modules/stealth/main.js");
 const customCdn = require("./modules/custom-cdn/main.js");
-const webRequestRouter = require("./modules/web_request_router/main.js");
+
+exports.onActivate = (ctx) => {
+  customCdn.register(ctx);
+  stealth.registerRule(ctx);
+};
 
 exports.onBiliAppReady = (app, { readConfig }) => {
   const timeout = readConfig()["fall-asleep-time"];
@@ -14,13 +18,11 @@ exports.onBiliAppReady = (app, { readConfig }) => {
   app.configService.customConfig.fallAsleepTime = timeout === 0 ? -1 : timeout;
 };
 
-exports.onBrowserWindowCreated = (window, { readConfig }) => {
-  // 直播间隐身
-  stealth.register(window, () => !!readConfig()["stealth-live"]);
-
-  // 自定义 CDN 线路
-  customCdn.register(readConfig);
-
-  // webRequest 拦截
-  webRequestRouter.register(window.webContents.session);
+exports.onBrowserWindowCreated = (window, { config, readConfig }) => {
+  const enabled = () => !!readConfig()["stealth-live"];
+  stealth.register(window, enabled);
+  const unsubscribe = config.onChange(settings => {
+    if (settings["stealth-live"]) stealth.register(window, enabled);
+  });
+  window.once("closed", unsubscribe);
 };

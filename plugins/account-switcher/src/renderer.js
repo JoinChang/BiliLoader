@@ -171,16 +171,16 @@ function injectStyles() {
   document.head.appendChild(style);
 }
 
-export const onPageLoaded = async (url) => {
-  if (url.includes("#/page/settings")) {
-    injectStyles();
-    const tryInject = () => {
-      if (document.querySelector(".settings_content--item.login-item")) {
-        injectAccountSwitcher();
-      } else {
-        requestAnimationFrame(tryInject);
-      }
-    };
-    tryInject();
+export const onPageLoaded = (url, { onDispose }) => {
+  if (!url.includes("#/page/settings")) return;
+  injectStyles();
+  const observer = new MutationObserver(tryInject);
+  function tryInject() {
+    if (!document.querySelector(".settings_content--item.login-item")) return;
+    observer.disconnect();
+    injectAccountSwitcher();
   }
+  observer.observe(document.body, { childList: true, subtree: true });
+  onDispose(() => observer.disconnect());
+  tryInject();
 };

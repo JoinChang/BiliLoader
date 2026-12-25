@@ -56,16 +56,16 @@ function runPreloadScript(content) {
 }
 
 // 插件 preload 脚本执行
-function runPluginPreloadScript(content) {
+function runPluginPreloadScript(content, context) {
   const fn = new Function(
     "contextBridge", "webFrame", "ipcRenderer",
-    "BiliLoader",
+    "BiliLoader", "ctx",
     "exports", "module",
     content
   );
   const exports = {};
   const module = { exports };
-  return fn(contextBridge, webFrame, ipcRenderer, globalThis.BiliLoader, exports, module);
+  return fn(contextBridge, webFrame, ipcRenderer, globalThis.BiliLoader, context, exports, module);
 }
 
 // 先安装首屏过滤，再异步加载依赖 DOM、客户端桥接和 Vue 的插件。
@@ -79,12 +79,12 @@ async function loadPreload() {
     }
   }
 
-  const initRes = await fetch(`local://root/src/init/preload.js`);
+  const initRes = await fetch("bililoader://root/src/init/preload.js");
   if (!initRes.ok) throw new Error(`加载 init/preload.js 失败: HTTP ${initRes.status}`);
   const initialized = runPreloadScript(await initRes.text());
   if (initialized === false) return false;
 
-  const loaderRes = await fetch(`local://root/src/plugin_loader/preload.js`);
+  const loaderRes = await fetch("bililoader://root/src/plugin_loader/preload.js");
   if (!loaderRes.ok) throw new Error(`加载 plugin_loader/preload.js 失败: HTTP ${loaderRes.status}`);
   const loadPluginPreloads = runPreloadScript(await loaderRes.text());
   await loadPluginPreloads(runPluginPreloadScript);
@@ -99,6 +99,6 @@ Promise.all([domReady, loadPreload()]).then(([, ok]) => {
   if (ok === false) return;
   const script = document.createElement("script");
   script.type = "module";
-  script.src = "local://root/src/renderer.js";
+  script.src = "bililoader://root/src/renderer.js";
   document.head.prepend(script);
 }).catch(error => console.error("[BiliLoader] 加载 Preload 失败", error));

@@ -1,7 +1,46 @@
 const fs = require("fs");
 const path = require("path");
+const { randomUUID } = require("crypto");
 const log = require("./clientLog.js");
 const defaults = require("./defaults.json");
+
+const electron = require("electron");
+const { isTrustedAppUrl, isBilibiliWebUrl } = require("./security.js");
+
+const listeners = new Map();
+
+function broadcastConfig(pluginId, config) {
+  if (!electron.app.isReady()) return;
+  for (const wc of electron.webContents.getAllWebContents()) {
+    if (wc.isDestroyed()) continue;
+    try {
+      const main = wc.mainFrame;
+      const url = main?.url || wc.getURL();
+      if (isTrustedAppUrl(url) || (pluginId && isBilibiliWebUrl(url))) {
+        wc.send("BiliLoader.configChanged", pluginId, config);
+      }
+      if (!pluginId || BiliLoader.plugins[pluginId].manifest.frames === "main") continue;
+      for (const frame of main?.framesInSubtree || []) {
+        if (frame !== main && isBilibiliWebUrl(frame.url)) {
+          frame.send("BiliLoader.configChanged", pluginId, config);
+        }
+      }
+    } catch (error) {
+      // 窗口可能在配置落盘后退出，其他窗口仍需收到通知。
+      log.warn("[BiliLoader] 发送配置变更失败", error);
+    }
+  }
+}
+
+function onConfigChange(pluginId, listener) {
+  if (!listeners.has(pluginId)) listeners.set(pluginId, new Set());
+  const group = listeners.get(pluginId);
+  group.add(listener);
+  return () => {
+    group.delete(listener);
+    if (!group.size) listeners.delete(pluginId);
+  };
+}
 
 function getDefaultUpdateChannel() {
   const version = String(globalThis.BiliLoader?.versions?.bili_loader || "");
@@ -40,36 +79,69 @@ function getConfigPath(pluginId) {
   return path.join(plugin.path.data, "config.json");
 }
 
-function readConfig(pluginId) {
-  const configPath = getConfigPath(pluginId);
-  if (!configPath) return {};
+function readStoredConfig(file) {
   try {
-    const data = fs.readFileSync(configPath, "utf-8");
-    const parsed = JSON.parse(data);
-    if (configPath === BiliLoader.path.config) {
-      return { ...getGlobalDefaults(), ...parsed };
+    const value = JSON.parse(fs.readFileSync(file, "utf8"));
+    if (!value || typeof value !== "object" || Array.isArray(value)) {
+      throw new Error("配置必须是 JSON 对象");
     }
-    return parsed;
-  } catch (e) {
-    if (configPath === BiliLoader.path.config) {
-      return getGlobalDefaults();
-    }
-    return {};
+    return value;
+  } catch (error) {
+    if (error.code === "ENOENT") return {};
+    throw error;
+  }
+}
+
+function effectiveConfig(pluginId, stored) {
+  const base = pluginId ? BiliLoader.plugins[pluginId].defaults : getGlobalDefaults();
+  return { ...base, ...stored };
+}
+
+function readConfig(pluginId, strict = false) {
+  const file = getConfigPath(pluginId);
+  if (!file) return {};
+  try {
+    return effectiveConfig(pluginId, readStoredConfig(file));
+  } catch (error) {
+    if (strict) throw error;
+    log.error(`[BiliLoader] 读取配置失败: ${file}`, error);
+    return effectiveConfig(pluginId, {});
   }
 }
 
 function writeConfig(pluginId, config) {
-  const configPath = getConfigPath(pluginId);
-  if (!configPath) return false;
+  const file = getConfigPath(pluginId);
+  if (!file || !config || typeof config !== "object" || Array.isArray(config)) return false;
+  const temp = file + "." + randomUUID() + ".tmp";
   try {
-    const serialized = JSON.stringify(config, null, 4);
-    if (typeof serialized !== "string") return false;
-    fs.writeFileSync(configPath, serialized);
-    return true;
-  } catch (e) {
-    log.error(`[BiliLoader] 配置保存失败: ${e}`);
+    fs.writeFileSync(temp, JSON.stringify(config, null, 4), { flag: "wx" });
+    fs.renameSync(temp, file);
+  } catch (error) {
+    log.error("[BiliLoader] 配置保存失败", error);
+    if (error.code !== "EEXIST") fs.rmSync(temp, { force: true });
     return false;
   }
+  const saved = effectiveConfig(pluginId, config);
+  broadcastConfig(pluginId || "", saved);
+  if (pluginId) {
+    for (const listener of listeners.get(pluginId) || []) {
+      try { listener(saved); } catch (error) {
+        log.error("[BiliLoader] 插件配置监听失败", error);
+      }
+    }
+  }
+  return true;
 }
 
-module.exports = { ensureDirectories, readConfig, writeConfig };
+// 在主进程一次同步完成读取、合并与替换，避免窗口用旧快照覆盖其他字段。
+function patchConfig(pluginId, changes) {
+  const file = getConfigPath(pluginId);
+  if (!file || !changes || typeof changes !== "object" || Array.isArray(changes)) {
+    throw new Error("无效的配置变更");
+  }
+  const next = { ...readStoredConfig(file), ...changes };
+  if (!writeConfig(pluginId, next)) throw new Error("保存配置失败");
+  return effectiveConfig(pluginId, next);
+}
+
+module.exports = { onConfigChange, ensureDirectories, readConfig, writeConfig, patchConfig };
