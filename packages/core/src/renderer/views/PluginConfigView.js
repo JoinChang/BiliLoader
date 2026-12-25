@@ -2,10 +2,14 @@ import {
   BaseComponent, Checkbox, Margin, Tabs, Title
 } from "../components/index.js";
 import { ConfigManager } from "../utils/config.js";
+import { getDefaultUpdateChannel } from "../utils/updater.js";
 import { createAboutSection } from "./AboutSection.js";
 import { mountPluginsView } from "./PluginsView.js";
 
 let unsubscribeGlobalConfig = null;
+let cleanupCatalog = null;
+
+const CATALOG_MIN_WIDTH = 860;
 
 const PluginConfigPanel = {
   props: {
@@ -15,8 +19,11 @@ const PluginConfigPanel = {
     const { h, Fragment } = Vue;
 
     return () => h(Fragment, null, [
-      ...props.items.map(item => {
-        return h("div", { class: "settings_content--item" }, [
+      ...props.items.map((item, index) => {
+        return h("div", {
+          class: "settings_content--item",
+          "data-bl-section-index": index,
+        }, [
           new Title({
             text: item.name,
             order: 4,
@@ -34,13 +41,46 @@ const PluginConfigPanel = {
   }
 };
 
+const SettingsCatalogPanel = {
+  props: {
+    items: Array,
+    activeIndex: Number,
+    onSelect: Function,
+  },
+  setup(props) {
+    const { h, Fragment } = Vue;
+    return () => h(Fragment, null, props.items.map((item, index) =>
+      h("button", {
+        key: `${index}-${item.name}`,
+        type: "button",
+        class: [
+          "settings_catalog--item",
+          "text_ellipsis",
+          props.activeIndex === index && "active",
+        ],
+        onClick: () => props.onSelect(index),
+      }, [
+        h("span", null, item.name),
+      ])
+    ));
+  },
+};
+
 export class PluginConfigView {
   constructor(config) {
     this.config = config;
     this.settings_wrapper = null;
     this.plugins_wrapper = null;
     this.settings_items = Vue.reactive([]);
+    this._catalogState = Vue.reactive({
+      activeIndex: 0,
+      visible: false,
+      narrow: false,
+    });
+    this._catalogEl = null;
+    this._syncCatalogActive = () => {};
     this._pluginsView = null;
+    this._aboutSection = null;
   }
 
   static async createInstance() {
@@ -49,6 +89,7 @@ export class PluginConfigView {
       blockAppUpdate: true,
       enableMcpServer: false,
       mcpDebugPort: 9222,
+      updateChannel: getDefaultUpdateChannel(),
       disabledPlugins: [],
       pluginRegistries: [],
     });
@@ -81,14 +122,16 @@ export class PluginConfigView {
       config.applyRemoteConfig(nextConfig);
       view._pluginsView?.syncConfig();
       view._pluginsView?.refreshPlugins();
+      view._aboutSection?.syncConfig();
     }) || null;
     view.injectStyle();
     view.initializeSettingsWrapper(original);
+    view.initializeCatalog(original);
     view.renderTabs(header, original);
     view.renderSettingsWrapper();
     view._renderPluginSettings();
     view._pluginsView = mountPluginsView(view.plugins_wrapper, { config });
-    createAboutSection(view);
+    view._aboutSection = createAboutSection(view);
     return view;
   }
 
@@ -120,6 +163,7 @@ export class PluginConfigView {
         this.plugins_wrapper.style.display = tab === "Plugins" ? "" : "none";
         scroller.classList.toggle("bl-settings-active", tab !== "Settings");
         scroller.scrollTop = scrollPositions[tab];
+        this._setCatalogVisible(tab === "BiliLoader");
       },
     }).renderVNode();
     vnode.appContext = app.__vue_app__._context;
@@ -132,6 +176,119 @@ export class PluginConfigView {
     const vnode = h(PluginConfigPanel, { items: this.settings_items });
     render(vnode, this.settings_wrapper);
   }
+
+  initializeCatalog(original) {
+    cleanupCatalog?.();
+    cleanupCatalog = null;
+
+    const scroller = original.parentElement;
+    const host = scroller?.parentElement;
+    if (!scroller || !host) return;
+
+    host.querySelector(".bl-settings-catalog")?.remove();
+    const nav = document.createElement("nav");
+    nav.className = "settings_catalog bl-settings-catalog hidden";
+    nav.setAttribute("aria-label", "BiliLoader 设置项目录");
+    host.appendChild(nav);
+    this._catalogEl = nav;
+
+    let lockTimer = null;
+    let locked = false;
+
+    const updateCatalogVisibility = () => {
+      const show = this._catalogState.visible
+        && !this._catalogState.narrow
+        && this.settings_items.length > 0;
+      nav.classList.toggle("hidden", !show);
+      this.settings_wrapper.classList.toggle("settings_content--padding", show);
+    };
+
+    const syncActiveFromScroll = () => {
+      if (!this._catalogState.visible || locked || this.settings_items.length === 0) return;
+      const sections = this.settings_wrapper.querySelectorAll("[data-bl-section-index]");
+      if (sections.length === 0) return;
+
+      if (scroller.scrollTop + scroller.clientHeight >= scroller.scrollHeight - 8) {
+        this._catalogState.activeIndex = sections.length - 1;
+        return;
+      }
+
+      const scrollerTop = scroller.getBoundingClientRect().top;
+      let active = 0;
+      for (let idx = 0; idx < sections.length; idx++) {
+        const relativeTop = sections[idx].getBoundingClientRect().top - scrollerTop;
+        if (relativeTop <= 80) {
+          active = idx;
+        } else {
+          break;
+        }
+      }
+      this._catalogState.activeIndex = active;
+    };
+
+    const scrollToSection = (index) => {
+      const section = this.settings_wrapper.querySelector(`[data-bl-section-index="${index}"]`);
+      if (!section) return;
+      this._catalogState.activeIndex = index;
+      locked = true;
+      clearTimeout(lockTimer);
+      lockTimer = setTimeout(() => {
+        locked = false;
+      }, 500);
+
+      const scrollerTop = scroller.getBoundingClientRect().top;
+      const sectionTop = section.getBoundingClientRect().top;
+      const targetTop = Math.max(0, scroller.scrollTop + (sectionTop - scrollerTop) - 20);
+      scroller.scrollTo({ top: targetTop, behavior: "smooth" });
+    };
+
+    const onScroll = () => {
+      syncActiveFromScroll();
+    };
+
+    const syncNarrow = () => {
+      this._catalogState.narrow = host.clientWidth < CATALOG_MIN_WIDTH;
+      this.plugins_wrapper.classList.toggle("settings_content--padding", !this._catalogState.narrow);
+      updateCatalogVisibility();
+    };
+
+    const resizeObserver = new ResizeObserver(syncNarrow);
+    resizeObserver.observe(host);
+    scroller.addEventListener("scroll", onScroll, { passive: true });
+    syncNarrow();
+
+    const { h, render } = Vue;
+    const CatalogHost = {
+      setup: () => () => h(SettingsCatalogPanel, {
+        items: this.settings_items,
+        activeIndex: this._catalogState.activeIndex,
+        onSelect: scrollToSection,
+      }),
+    };
+    render(h(CatalogHost), nav);
+
+    this._setCatalogVisible = (visible) => {
+      this._catalogState.visible = visible;
+      updateCatalogVisibility();
+      if (visible) {
+        requestAnimationFrame(syncActiveFromScroll);
+      }
+    };
+    this._syncCatalogActive = () => {
+      updateCatalogVisibility();
+      syncActiveFromScroll();
+    };
+
+    cleanupCatalog = () => {
+      clearTimeout(lockTimer);
+      scroller.removeEventListener("scroll", onScroll);
+      resizeObserver.disconnect();
+      render(null, nav);
+      nav.remove();
+    };
+  }
+
+  _setCatalogVisible() {}
 
   _renderPluginSettings() {
     this.createSettingsItem({
@@ -191,5 +348,6 @@ export class PluginConfigView {
         this.settings_items.splice(index, 0, newItem);
       }
     }
+    this._syncCatalogActive();
   }
 }

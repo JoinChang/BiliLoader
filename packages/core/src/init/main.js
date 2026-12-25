@@ -4,7 +4,7 @@ const path = require("path");
 const pkg = require("../../package.json");
 
 const { ensureDirectories, readConfig, writeConfig } = require("./config.js");
-const { updateBiliLoader } = require("./updater.js");
+const { checkBiliLoaderUpdate, updateBiliLoader } = require("./updater.js");
 const { getProfilePath } = require("./paths.js");
 const {
   listPlugins,
@@ -53,6 +53,7 @@ const BiliLoader = {
     openExternal: (...args) => electron.shell.openExternal(...args),
     openFolder: (...args) => electron.shell.showItemInFolder(...args),
     relaunch: () => { electron.app.relaunch(); electron.app.quit(); },
+    checkBiliLoaderUpdate,
     updateBiliLoader,
     listPlugins,
     setPluginEnabled,
@@ -93,7 +94,7 @@ ipcMain.on("BiliLoader.readPluginConfig", (event, pluginId) => {
 // API 方法白名单
 const API_WHITELIST = new Set([
   "readConfig", "writeConfig", "openExternal", "openFolder",
-  "relaunch", "updateBiliLoader", "setCache", "getCache",
+  "relaunch", "checkBiliLoaderUpdate", "updateBiliLoader", "setCache", "getCache",
   "listPlugins", "setPluginEnabled", "installPluginFromRemote",
   "installPluginFromLocal", "uninstallPlugin", "checkPluginUpdate",
   "fetchPluginRegistry", "openPluginFolder",

@@ -1,6 +1,11 @@
 @layer {
-    .app_settings .bl-settings-active ~ .settings_catalog {
+    .app_settings .bl-settings-active ~ .settings_catalog:not(.bl-settings-catalog) {
         display: none !important;
+    }
+
+    .app_settings .bl-settings-catalog {
+        max-height: calc(100% - 80px);
+        overflow-y: auto;
     }
 
     .app_settings .header_tab .vui_tabs--nav-slider {
@@ -121,7 +126,6 @@
     }
 
     .bl-plugins-page {
-        max-width: 760px;
         padding: 10px 0 20px;
     }
 
@@ -200,6 +204,72 @@
         display: flex;
         align-items: center;
         gap: 10px;
+    }
+
+    .bl-plugins-sort-btn.dropdown_select--button {
+        margin-top: 0 !important;
+        width: 124px !important;
+        height: 32px !important;
+        flex-shrink: 0;
+    }
+
+    .bl-plugins-filter-row {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        margin-top: 10px;
+    }
+
+    .bl-plugins-filter-chips {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 6px;
+    }
+
+    .bl-filter-chip {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+        box-sizing: border-box;
+        height: 26px;
+        padding: 0 11px;
+        border: none;
+        border-radius: 13px;
+        background: transparent;
+        color: var(--text2);
+        font-size: 13px;
+        line-height: 18px;
+        cursor: pointer;
+        user-select: none;
+        transition: color 0.15s ease, border-color 0.15s ease, background-color 0.15s ease;
+    }
+
+    .bl-filter-chip:hover {
+        color: var(--text1);
+        background: var(--graph_bg_thin);
+    }
+
+    .bl-filter-chip.is-active {
+        color: var(--brand_pink);
+        background: var(--brand_pink_thin, rgba(255, 102, 153, 0.08));
+        font-weight: 500;
+    }
+
+    .bl-filter-chip-count {
+        font-size: 11px;
+        color: var(--text3);
+    }
+
+    .bl-filter-chip.is-active .bl-filter-chip-count {
+        color: var(--brand_pink);
+    }
+
+    .bl-plugins-filter-summary {
+        font-size: 12px;
+        line-height: 18px;
     }
 
     .bl-plugin-banner {
@@ -548,5 +618,65 @@
 
     .bl-registry-card-actions {
         flex-shrink: 0;
+    }
+
+    .bl-about-meta {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        margin-top: 14px;
+    }
+
+    .bl-about-row {
+        display: flex;
+        align-items: center;
+        gap: 14px;
+        min-height: 20px;
+        font-size: 13px;
+        line-height: 20px;
+    }
+
+    .bl-about-label {
+        flex-shrink: 0;
+        width: 56px;
+        color: var(--text3);
+    }
+
+    .bl-about-value {
+        color: var(--text1);
+    }
+
+    .bl-about-value.is-version {
+        font-weight: 500;
+    }
+
+    .bl-about-value.is-muted {
+        color: var(--text2);
+    }
+
+    .bl-about-actions {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 12px;
+        margin-top: 16px;
+    }
+
+    .bl-about-update-group {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+    }
+
+    .bl-about-channel .dropdown_select--button {
+        margin-top: 0 !important;
+        width: 148px !important;
+        height: 34px !important;
+    }
+
+    .bl-about-divider {
+        width: 1px;
+        height: 18px;
+        background: var(--line_regular);
     }
 }

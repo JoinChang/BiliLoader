@@ -3,6 +3,18 @@ const path = require("path");
 const log = require("./clientLog.js");
 const defaults = require("./defaults.json");
 
+function getDefaultUpdateChannel() {
+  const version = String(globalThis.BiliLoader?.versions?.bili_loader || "");
+  return version.includes("-") ? "beta" : "stable";
+}
+
+function getGlobalDefaults() {
+  return {
+    ...defaults,
+    updateChannel: defaults.updateChannel || getDefaultUpdateChannel(),
+  };
+}
+
 function ensureDirectories(paths) {
   for (const dir of paths) {
     try {
@@ -29,12 +41,12 @@ function readConfig(pluginId) {
     const data = fs.readFileSync(configPath, "utf-8");
     const parsed = JSON.parse(data);
     if (configPath === BiliLoader.path.config) {
-      return { ...defaults, ...parsed };
+      return { ...getGlobalDefaults(), ...parsed };
     }
     return parsed;
   } catch (e) {
     if (configPath === BiliLoader.path.config) {
-      return { ...defaults };
+      return getGlobalDefaults();
     }
     return {};
   }

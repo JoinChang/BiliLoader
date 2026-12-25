@@ -25,6 +25,7 @@ Object.defineProperty(globalThis, "BiliLoader", {
       openExternal: (...args) => invokeAPI("openExternal", args),
       openFolder: (...args) => invokeAPI("openFolder", args),
       relaunch: () => invokeAPI("relaunch", []),
+      checkBiliLoaderUpdate: (...args) => invokeAPI("checkBiliLoaderUpdate", args),
       updateBiliLoader: (...args) => invokeAPI("updateBiliLoader", args),
       listPlugins: () => invokeAPI("listPlugins", []),
       setPluginEnabled: (...args) => invokeAPI("setPluginEnabled", args),

@@ -1,6 +1,32 @@
 import { Toast } from "../components/index.js";
 import { showPluginInstallDialog } from "./PluginInstallDialog.js";
 
+const SORT_ARROW_ICON = '<path fill="none" stroke-linejoin="round" stroke-linecap="round" stroke-width="145.067" stroke="currentColor" d="m341.333 170.667 341.334 341.332-341.334 341.335"></path>';
+
+const INSTALLED_SORT_OPTIONS = [
+  { label: "默认排序", value: "default" },
+  { label: "名称 A-Z", value: "name-asc" },
+  { label: "名称 Z-A", value: "name-desc" },
+  { label: "已启用优先", value: "status" },
+  { label: "最近安装", value: "installed-desc" },
+];
+
+const REGISTRY_SORT_OPTIONS = [
+  { label: "默认顺序", value: "default" },
+  { label: "名称 A-Z", value: "name-asc" },
+  { label: "名称 Z-A", value: "name-desc" },
+  { label: "可更新优先", value: "updatable-first" },
+];
+
+function compareNames(left, right) {
+  return String(left || "").localeCompare(String(right || ""), "zh-Hans-CN");
+}
+
+function getInstalledTimestamp(plugin) {
+  const ts = Date.parse(plugin.installSource?.installedAt || "");
+  return Number.isNaN(ts) ? 0 : ts;
+}
+
 function isNewerVersion(current, latest) {
   if (!current || !latest) return false;
   const parse = (ver) => {
@@ -174,6 +200,7 @@ export function mountPluginsView(container, { config }) {
   const { h, render, reactive } = Vue;
   const VButton = app.__vue_app__.component("VButton");
   const VCheckbox = app.__vue_app__.component("VCheckbox");
+  const VDropdown = app.__vue_app__.component("VDropdown");
   const VInput = app.__vue_app__.component("VInput");
 
   const savedRegistries = Array.isArray(config.get("pluginRegistries"))
@@ -192,6 +219,8 @@ export function mountPluginsView(container, { config }) {
     globalEnabled: true,
     plugins: [],
     installedQuery: "",
+    installedFilter: "all",
+    installedSort: "default",
     checkingUpdates: false,
     updates: {},
     updatingIds: {},
@@ -206,6 +235,8 @@ export function mountPluginsView(container, { config }) {
     addingRegistry: false,
     addRegistryError: null,
     registryQuery: "",
+    registryFilter: "all",
+    registrySort: "default",
     installingItemKey: null,
   });
 
@@ -472,6 +503,145 @@ export function mountPluginsView(container, { config }) {
     }
   }
 
+  function renderSortDropdown({ value, options, onChange, title = "排序方式" }) {
+    const current = options.find((opt) => opt.value === value) || options[0];
+    return h(VDropdown, {
+      placement: "bottom-end",
+      trigger: "click",
+      clickHide: true,
+      offset: 8,
+    }, {
+      default: () => h("button", {
+        type: "button",
+        title,
+        class: "vui_button dropdown_select--button bl-plugins-sort-btn p_relative fs_4 text_ellipsis text_left",
+      }, [
+        current.label,
+        h("svg", {
+          xmlns: "http://www.w3.org/2000/svg",
+          viewBox: "0 0 1024 1024",
+          class: "dropdown_select--button--icon rotate_90 p_absolute",
+          innerHTML: SORT_ARROW_ICON,
+        }),
+      ]),
+      content: () => h("div", { class: "dropdown_select--content settings-dropdown" },
+        options.map((opt, idx) => h("div", {
+          key: opt.value,
+          class: [
+            "dropdown_select--option",
+            "cs_pointer",
+            opt.value === value && "is-active",
+            idx > 0 && "mt_xs",
+          ],
+          onClick: () => onChange(opt.value),
+        }, [
+          h("div", { class: "dropdown_select--option-title" }, opt.label),
+        ]))
+      ),
+    });
+  }
+
+  function renderFilterRow(chips, activeValue, onSelect, summaryText) {
+    return h("div", { class: "bl-plugins-filter-row" }, [
+      h("div", { class: "bl-plugins-filter-chips" }, chips.map((chip) => h("div", {
+        key: chip.value,
+        role: "button",
+        tabindex: 0,
+        "aria-pressed": activeValue === chip.value,
+        class: ["bl-filter-chip", activeValue === chip.value && "is-active"],
+        onClick: () => onSelect(chip.value),
+        onKeydown: (event) => {
+          if (event.key === "Enter" || event.key === " ") {
+            event.preventDefault();
+            onSelect(chip.value);
+          }
+        },
+      }, [
+        h("span", null, chip.label),
+        typeof chip.count === "number" && h("span", { class: "bl-filter-chip-count" }, String(chip.count)),
+      ]))),
+      summaryText && h("span", { class: "bl-plugins-filter-summary text3" }, summaryText),
+    ]);
+  }
+
+  function matchesInstalledFilter(plugin, filter) {
+    if (filter === "enabled") return plugin.enabled && !plugin.uninstalled;
+    if (filter === "disabled") return !plugin.enabled && !plugin.uninstalled;
+    if (filter === "user") return plugin.source === "user" && !plugin.uninstalled;
+    if (filter === "builtin") return plugin.source === "builtin";
+    if (filter === "updatable") return Boolean(state.updates[plugin.id]?.hasUpdate) && !plugin.uninstalled;
+    if (filter === "issue") return Boolean(plugin.error || plugin.missingDependencies?.length > 0);
+    return true;
+  }
+
+  function sortInstalledPlugins(list, sortBy) {
+    const copy = [...list];
+    copy.sort((left, right) => {
+      if (sortBy === "name-asc") {
+        return compareNames(left.name, right.name);
+      }
+      if (sortBy === "name-desc") {
+        return compareNames(right.name, left.name);
+      }
+      if (sortBy === "status") {
+        const leftEnabled = left.enabled && !left.uninstalled;
+        const rightEnabled = right.enabled && !right.uninstalled;
+        if (leftEnabled !== rightEnabled) return leftEnabled ? -1 : 1;
+        return compareNames(left.name, right.name);
+      }
+      if (sortBy === "installed-desc") {
+        const diff = getInstalledTimestamp(right) - getInstalledTimestamp(left);
+        if (diff !== 0) return diff;
+        if (left.source !== right.source) return left.source === "user" ? -1 : 1;
+        return compareNames(left.name, right.name);
+      }
+      const leftUpdatable = Boolean(state.updates[left.id]?.hasUpdate);
+      const rightUpdatable = Boolean(state.updates[right.id]?.hasUpdate);
+      if (leftUpdatable !== rightUpdatable) return leftUpdatable ? -1 : 1;
+      if (left.uninstalled !== right.uninstalled) return left.uninstalled ? -1 : 1;
+      if (left.source !== right.source) return left.source === "user" ? -1 : 1;
+      return compareNames(left.name, right.name);
+    });
+    return copy;
+  }
+
+  function getRegistryItemStatus(item, installedById) {
+    const installed = item.id ? installedById[item.id] : null;
+    const hasUpdate = Boolean(installed && item.version && isNewerVersion(installed.version, item.version));
+    return { installed, hasUpdate };
+  }
+
+  function matchesRegistryFilter(item, filter, installedById) {
+    if (filter === "all") return true;
+    const { installed, hasUpdate } = getRegistryItemStatus(item, installedById);
+    if (filter === "not-installed") return !installed;
+    if (filter === "installed") return Boolean(installed);
+    if (filter === "updatable") return hasUpdate;
+    return true;
+  }
+
+  function sortRegistryItems(items, sortBy, installedById) {
+    if (sortBy === "default") return items;
+    const copy = [...items];
+    copy.sort((left, right) => {
+      if (sortBy === "name-asc") return compareNames(left.name, right.name);
+      if (sortBy === "name-desc") return compareNames(right.name, left.name);
+      if (sortBy === "updatable-first") {
+        const rank = (item) => {
+          const { installed, hasUpdate } = getRegistryItemStatus(item, installedById);
+          if (hasUpdate) return 0;
+          if (!installed) return 1;
+          return 2;
+        };
+        const diff = rank(left) - rank(right);
+        if (diff !== 0) return diff;
+        return compareNames(left.name, right.name);
+      }
+      return 0;
+    });
+    return copy;
+  }
+
   function renderPluginCard(plugin) {
     const updateInfo = state.updates[plugin.id];
     const isUpdating = Boolean(state.updatingIds[plugin.id]);
@@ -562,14 +732,49 @@ export function mountPluginsView(container, { config }) {
       return h("div", { class: "bl-install-empty text3" }, "当前没有已安装的插件，可点击右上角「安装插件」或切换到「插件源」安装。");
     }
 
+    const counts = {
+      all: state.plugins.length,
+      enabled: 0,
+      disabled: 0,
+      user: 0,
+      builtin: 0,
+      updatable: 0,
+      issue: 0,
+    };
+    for (const plugin of state.plugins) {
+      if (matchesInstalledFilter(plugin, "enabled")) counts.enabled += 1;
+      if (matchesInstalledFilter(plugin, "disabled")) counts.disabled += 1;
+      if (matchesInstalledFilter(plugin, "user")) counts.user += 1;
+      if (matchesInstalledFilter(plugin, "builtin")) counts.builtin += 1;
+      if (matchesInstalledFilter(plugin, "updatable")) counts.updatable += 1;
+      if (matchesInstalledFilter(plugin, "issue")) counts.issue += 1;
+    }
+
+    const filterChips = [
+      { label: "全部", value: "all", count: counts.all },
+      { label: "已启用", value: "enabled", count: counts.enabled },
+      { label: "已禁用", value: "disabled", count: counts.disabled },
+      { label: "用户安装", value: "user", count: counts.user },
+      { label: "内置", value: "builtin", count: counts.builtin },
+    ];
+    if (counts.updatable > 0 || state.installedFilter === "updatable") {
+      filterChips.push({ label: "可更新", value: "updatable", count: counts.updatable });
+    }
+    if (counts.issue > 0 || state.installedFilter === "issue") {
+      filterChips.push({ label: "异常", value: "issue", count: counts.issue });
+    }
+
     const query = state.installedQuery.trim().toLowerCase();
-    const filtered = state.plugins.filter((plugin) => {
+    const filtered = sortInstalledPlugins(state.plugins.filter((plugin) => {
+      if (!matchesInstalledFilter(plugin, state.installedFilter)) return false;
       if (!query) return true;
       return (plugin.name || "").toLowerCase().includes(query)
         || (plugin.id || "").toLowerCase().includes(query)
         || (plugin.description || "").toLowerCase().includes(query)
         || (plugin.author?.name || "").toLowerCase().includes(query);
-    });
+    }), state.installedSort);
+
+    const isFiltered = Boolean(query) || state.installedFilter !== "all";
 
     return h("div", { class: "bl-plugins-pane" }, [
       h("div", { class: "bl-plugins-search-row" }, [
@@ -583,10 +788,36 @@ export function mountPluginsView(container, { config }) {
             },
           }),
         ]),
-        query && h("span", { class: "text3 fs_5" }, `匹配 ${filtered.length} / ${state.plugins.length}`),
+        renderSortDropdown({
+          value: state.installedSort,
+          options: INSTALLED_SORT_OPTIONS,
+          onChange: (val) => {
+            state.installedSort = val;
+          },
+        }),
       ]),
+      renderFilterRow(
+        filterChips,
+        state.installedFilter,
+        (val) => {
+          state.installedFilter = val;
+        },
+        isFiltered ? `显示 ${filtered.length} / ${state.plugins.length}` : null
+      ),
       filtered.length === 0
-        ? h("div", { class: "bl-install-empty text3" }, "没有匹配的已安装插件")
+        ? h("div", { class: "bl-install-empty text3" }, [
+            h("p", { style: "margin: 0;" }, "没有符合条件的已安装插件"),
+            isFiltered && h("div", { class: "mt_sm" }, [
+              h(VButton, {
+                text: "重置筛选",
+                size: "small",
+                onClick: () => {
+                  state.installedQuery = "";
+                  state.installedFilter = "all";
+                },
+              }),
+            ]),
+          ])
         : h("div", { class: "bl-plugin-list" }, filtered.map(renderPluginCard)),
     ]);
   }
@@ -675,27 +906,30 @@ export function mountPluginsView(container, { config }) {
     ]);
   }
 
-  function renderProviderSection(url, installedById, query) {
+  function renderProviderSection(url, installedById, query, filter, sortBy) {
     const entry = state.registryStates[url] || { loading: false, error: null, data: null };
     const plugins = entry.data?.plugins || [];
-    const filtered = query
-      ? plugins.filter((item) => (item.name || "").toLowerCase().includes(query)
+    const isFiltered = Boolean(query) || filter !== "all";
+    const filtered = sortRegistryItems(plugins.filter((item) => {
+      if (!matchesRegistryFilter(item, filter, installedById)) return false;
+      if (!query) return true;
+      return (item.name || "").toLowerCase().includes(query)
           || (item.id || "").toLowerCase().includes(query)
           || (item.description || "").toLowerCase().includes(query)
-          || (item.author?.name || "").toLowerCase().includes(query))
-      : plugins;
+        || (item.author?.name || "").toLowerCase().includes(query);
+    }), sortBy, installedById);
 
-    if (query && !entry.loading && !entry.error && entry.data && filtered.length === 0) {
+    if (isFiltered && !entry.loading && !entry.error && entry.data && filtered.length === 0) {
       return null;
     }
 
-    const expanded = query ? true : Boolean(state.expandedRegistries[url]);
+    const expanded = isFiltered ? true : Boolean(state.expandedRegistries[url]);
     const displayName = entry.data?.name || formatRegistryUrl(url);
     const badgeText = entry.loading
       ? "加载中..."
       : entry.error
         ? "加载失败"
-        : query
+        : isFiltered
           ? `${filtered.length} / ${plugins.length} 个`
           : `${plugins.length} 个插件`;
 
@@ -769,9 +1003,37 @@ export function mountPluginsView(container, { config }) {
     const query = state.registryQuery.trim().toLowerCase();
     const installedById = buildInstalledIndex(state.plugins);
     const anyLoading = state.registries.some((url) => state.registryStates[url]?.loading);
+
+    const allRegistryItems = [];
+    for (const url of state.registries) {
+      const list = state.registryStates[url]?.data?.plugins;
+      if (Array.isArray(list)) allRegistryItems.push(...list);
+    }
+    const regCounts = {
+      all: allRegistryItems.length,
+      notInstalled: 0,
+      installed: 0,
+      updatable: 0,
+    };
+    for (const item of allRegistryItems) {
+      const { installed, hasUpdate } = getRegistryItemStatus(item, installedById);
+      if (!installed) regCounts.notInstalled += 1;
+      else regCounts.installed += 1;
+      if (hasUpdate) regCounts.updatable += 1;
+    }
+    const regFilterChips = [
+      { label: "全部", value: "all", count: regCounts.all },
+      { label: "未安装", value: "not-installed", count: regCounts.notInstalled },
+      { label: "已安装", value: "installed", count: regCounts.installed },
+    ];
+    if (regCounts.updatable > 0 || state.registryFilter === "updatable") {
+      regFilterChips.push({ label: "可更新", value: "updatable", count: regCounts.updatable });
+    }
+
     const sections = state.registries
-      .map((url) => renderProviderSection(url, installedById, query))
+      .map((url) => renderProviderSection(url, installedById, query, state.registryFilter, state.registrySort))
       .filter(Boolean);
+    const isFiltered = Boolean(query) || state.registryFilter !== "all";
 
     return h("div", { class: "bl-plugins-pane" }, [
       h("div", { class: "bl-plugins-search-row" }, [
@@ -785,6 +1047,13 @@ export function mountPluginsView(container, { config }) {
             },
           }),
         ]),
+        renderSortDropdown({
+          value: state.registrySort,
+          options: REGISTRY_SORT_OPTIONS,
+          onChange: (val) => {
+            state.registrySort = val;
+          },
+        }),
         h(VButton, {
           text: state.showAddRegistry ? "收起添加" : "添加插件源",
           onClick: () => {
@@ -798,9 +1067,29 @@ export function mountPluginsView(container, { config }) {
           onClick: refreshAllRegistries,
         }),
       ]),
+      renderFilterRow(
+        regFilterChips,
+        state.registryFilter,
+        (val) => {
+          state.registryFilter = val;
+        },
+        null
+      ),
       state.showAddRegistry && renderAddRegistryBox({ emptyMode: false }),
       sections.length === 0
-        ? h("div", { class: "bl-install-empty text3" }, "没有匹配的插件")
+        ? h("div", { class: "bl-install-empty text3" }, [
+            h("p", { style: "margin: 0;" }, "没有符合条件的插件"),
+            isFiltered && h("div", { class: "mt_sm" }, [
+              h(VButton, {
+                text: "重置筛选",
+                size: "small",
+                onClick: () => {
+                  state.registryQuery = "";
+                  state.registryFilter = "all";
+                },
+              }),
+            ]),
+          ])
         : h("div", { class: "bl-provider-list" }, sections),
     ]);
   }

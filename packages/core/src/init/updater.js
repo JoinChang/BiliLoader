@@ -5,6 +5,13 @@ const https = require("https");
 const { execFileSync } = require("child_process");
 const log = require("./clientLog.js");
 
+const GITHUB_REPO = "JoinChang/BiliLoader";
+const RELEASES_API = `https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=20`;
+const RELEASES_ATOM_URL = `https://github.com/${GITHUB_REPO}/releases.atom`;
+const UPDATE_CHANNELS = Object.freeze({
+  STABLE: "stable",
+  BETA: "beta",
+});
 const ALLOWED_HOSTS = new Set([
   "github.com",
   "api.github.com",
@@ -16,8 +23,95 @@ const ALLOWED_HOSTS = new Set([
 const MAX_REDIRECTS = 5;
 const REQUEST_TIMEOUT_MS = 60000;
 const MAX_UPDATE_BYTES = 100 * 1024 * 1024;
+const MAX_TEXT_BYTES = 2 * 1024 * 1024;
 const PRESERVE_NAMES = new Set([".git", "node_modules"]);
 const IGNORED_TOP_ENTRIES = new Set(["__MACOSX", ".DS_Store", "Thumbs.db"]);
+
+let cachedApiReleases = null;
+
+function parseVersion(version) {
+  const cleaned = String(version || "0.0.0").trim().replace(/^v/i, "").split("+", 1)[0];
+  const dashIndex = cleaned.indexOf("-");
+  const corePart = dashIndex === -1 ? cleaned : cleaned.slice(0, dashIndex);
+  const prereleasePart = dashIndex === -1 ? "" : cleaned.slice(dashIndex + 1);
+  const core = corePart.split(".").map((seg) => {
+    const num = parseInt(seg, 10);
+    return Number.isNaN(num) ? 0 : num;
+  });
+  const prerelease = prereleasePart ? prereleasePart.split(".") : [];
+  return { core, prerelease };
+}
+
+function comparePrerelease(leftIds, rightIds) {
+  const len = Math.max(leftIds.length, rightIds.length);
+  for (let i = 0; i < len; i++) {
+    if (i >= leftIds.length) return 1;
+    if (i >= rightIds.length) return -1;
+    const leftId = leftIds[i];
+    const rightId = rightIds[i];
+    if (leftId === rightId) continue;
+    const leftNum = /^\d+$/.test(leftId) ? Number(leftId) : null;
+    const rightNum = /^\d+$/.test(rightId) ? Number(rightId) : null;
+    if (leftNum !== null && rightNum !== null) return rightNum - leftNum;
+    if (leftNum !== null) return 1;
+    if (rightNum !== null) return -1;
+    return rightId > leftId ? 1 : -1;
+  }
+  return 0;
+}
+
+function compareVersions(current, latest) {
+  const left = parseVersion(current);
+  const right = parseVersion(latest);
+  for (let i = 0; i < Math.max(left.core.length, right.core.length); i++) {
+    const diff = (right.core[i] || 0) - (left.core[i] || 0);
+    if (diff !== 0) return diff;
+  }
+  if (left.prerelease.length > 0 && right.prerelease.length === 0) return 1;
+  if (left.prerelease.length === 0 && right.prerelease.length > 0) return -1;
+  return comparePrerelease(left.prerelease, right.prerelease);
+}
+
+function normalizeUpdateChannel(channel, version) {
+  if (channel === UPDATE_CHANNELS.STABLE || channel === UPDATE_CHANNELS.BETA) {
+    return channel;
+  }
+  return parseVersion(version).prerelease.length > 0
+    ? UPDATE_CHANNELS.BETA
+    : UPDATE_CHANNELS.STABLE;
+}
+
+function pickReleaseZipUrl(release) {
+  const assets = Array.isArray(release?.assets) ? release.assets : [];
+  const zipAssets = assets.filter((asset) =>
+    typeof asset?.name === "string"
+    && asset.name.toLowerCase().endsWith(".zip")
+    && typeof asset.browser_download_url === "string"
+  );
+  const releaseZip = zipAssets.find((asset) => /^BiliLoader-.*\.zip$/i.test(asset.name))
+    || zipAssets.find((asset) => !/source/i.test(asset.name))
+    || zipAssets[0];
+  return releaseZip?.browser_download_url || release?.zipball_url || null;
+}
+
+function pickTargetRelease(published, channel) {
+  if (published.length === 0) return null;
+  const candidates = channel === UPDATE_CHANNELS.BETA
+    ? published
+    : published.filter((release) => !release.prerelease);
+  if (candidates.length === 0) return null;
+  return candidates.reduce((best, release) =>
+    compareVersions(best.tag_name, release.tag_name) > 0 ? release : best
+  );
+}
+
+function normalizeHeaders(rawHeaders) {
+  const out = {};
+  for (const [key, value] of Object.entries(rawHeaders || {})) {
+    out[key.toLowerCase()] = Array.isArray(value) ? value[0] : value;
+  }
+  return out;
+}
 
 function validateUrl(url) {
   let parsed;
@@ -186,6 +280,271 @@ function downloadViaNode(url, dest, redirects = 0) {
 
 function download(url, dest) {
   return getElectronNet() ? downloadViaElectronNet(url, dest) : downloadViaNode(url, dest);
+}
+
+function fetchTextViaElectronNet(url, headers = {}) {
+  validateUrl(url);
+  const net = getElectronNet();
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let redirects = 0;
+    let receivedBytes = 0;
+    const chunks = [];
+
+    const finish = (err, result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(result);
+    };
+
+    const req = net.request({ method: "GET", url, redirect: "manual" });
+    req.setHeader("User-Agent", "BiliLoader");
+    for (const [key, value] of Object.entries(headers)) {
+      if (value) req.setHeader(key, value);
+    }
+
+    const timer = setTimeout(() => {
+      req.abort();
+      finish(new Error("请求超时"));
+    }, REQUEST_TIMEOUT_MS);
+
+    req.on("redirect", (_statusCode, _method, redirectUrl) => {
+      redirects += 1;
+      if (redirects > MAX_REDIRECTS) {
+        req.abort();
+        finish(new Error("重定向次数过多"));
+        return;
+      }
+      try {
+        validateUrl(redirectUrl);
+        req.followRedirect();
+      } catch (err) {
+        req.abort();
+        finish(err);
+      }
+    });
+
+    req.on("response", (res) => {
+      const statusCode = res.statusCode;
+      const resHeaders = normalizeHeaders(res.headers);
+      res.on("data", (chunk) => {
+        receivedBytes += chunk.length;
+        if (receivedBytes > MAX_TEXT_BYTES) {
+          req.abort();
+          finish(new Error("响应体体积超出限制"));
+          return;
+        }
+        chunks.push(Buffer.from(chunk));
+      });
+      res.on("end", () => {
+        finish(null, {
+          statusCode,
+          headers: resHeaders,
+          body: Buffer.concat(chunks).toString("utf-8"),
+        });
+      });
+      res.on("error", (err) => finish(err));
+    });
+
+    req.on("error", (err) => finish(err));
+    req.end();
+  });
+}
+
+function fetchTextViaNode(url, headers = {}, redirects = 0) {
+  if (redirects > MAX_REDIRECTS) {
+    return Promise.reject(new Error("重定向次数过多"));
+  }
+  const parsed = validateUrl(url);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let receivedBytes = 0;
+    const chunks = [];
+
+    const finish = (err, result) => {
+      if (settled) return;
+      settled = true;
+      if (err) reject(err);
+      else resolve(result);
+    };
+
+    const reqHeaders = { "User-Agent": "BiliLoader" };
+    for (const [key, value] of Object.entries(headers)) {
+      if (value) reqHeaders[key] = value;
+    }
+
+    const req = https.get(parsed, {
+      headers: reqHeaders,
+      timeout: REQUEST_TIMEOUT_MS,
+    }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume();
+        const nextUrl = new URL(res.headers.location, parsed).toString();
+        fetchTextViaNode(nextUrl, headers, redirects + 1).then((r) => finish(null, r), finish);
+        return;
+      }
+      const statusCode = res.statusCode;
+      const resHeaders = normalizeHeaders(res.headers);
+      res.on("data", (chunk) => {
+        receivedBytes += chunk.length;
+        if (receivedBytes > MAX_TEXT_BYTES) {
+          req.destroy();
+          finish(new Error("响应体体积超出限制"));
+          return;
+        }
+        chunks.push(Buffer.from(chunk));
+      });
+      res.on("end", () => {
+        finish(null, {
+          statusCode,
+          headers: resHeaders,
+          body: Buffer.concat(chunks).toString("utf-8"),
+        });
+      });
+      res.on("error", finish);
+    });
+
+    req.on("timeout", () => req.destroy(new Error("请求超时")));
+    req.on("error", finish);
+  });
+}
+
+function fetchText(url, headers = {}) {
+  return getElectronNet() ? fetchTextViaElectronNet(url, headers) : fetchTextViaNode(url, headers);
+}
+
+function parseReleasesAtom(xml) {
+  const releases = [];
+  const entryPattern = /<entry\b[^>]*>([\s\S]*?)<\/entry>/gi;
+  let entryMatch;
+  while ((entryMatch = entryPattern.exec(xml)) !== null) {
+    const entry = entryMatch[1];
+    const linkMatch = entry.match(/<link\b[^>]*href="([^"]*\/releases\/tag\/([^"]+))"[^>]*>/i);
+    if (!linkMatch) continue;
+    const htmlUrl = linkMatch[1];
+    const tagName = decodeURIComponent(linkMatch[2]);
+    releases.push({
+      tag_name: tagName,
+      prerelease: parseVersion(tagName).prerelease.length > 0,
+      draft: false,
+      body: "",
+      html_url: htmlUrl,
+      zipUrl: null,
+    });
+  }
+  return releases;
+}
+
+function pickReleaseZipFromHtml(html) {
+  const hrefs = [];
+  const pattern = /href="([^"]+\.zip)"/gi;
+  let match;
+  while ((match = pattern.exec(html)) !== null) {
+    const href = match[1];
+    hrefs.push(href.startsWith("http") ? href : `https://github.com${href}`);
+  }
+  const downloadZips = hrefs.filter((url) => url.includes("/releases/download/"));
+  return downloadZips.find((url) => /\/BiliLoader-[^/]+\.zip$/i.test(url))
+    || downloadZips.find((url) => !/source/i.test(url))
+    || downloadZips[0]
+    || hrefs.find((url) => url.includes("/archive/refs/tags/"))
+    || null;
+}
+
+async function fetchReleasesFromApi() {
+  const headers = { Accept: "application/vnd.github+json" };
+  if (cachedApiReleases?.etag) {
+    headers["If-None-Match"] = cachedApiReleases.etag;
+  }
+  const res = await fetchText(RELEASES_API, headers);
+  if (res.statusCode === 304 && cachedApiReleases) {
+    return { ok: true, releases: cachedApiReleases.releases };
+  }
+  if (res.statusCode === 200) {
+    const data = JSON.parse(res.body);
+    if (!Array.isArray(data)) {
+      throw new Error("GitHub API 返回格式异常");
+    }
+    const releases = data
+      .filter((release) => release && !release.draft && release.tag_name)
+      .map((release) => ({
+        tag_name: release.tag_name,
+        prerelease: Boolean(release.prerelease),
+        draft: false,
+        body: release.body || "",
+        html_url: release.html_url || null,
+        zipUrl: pickReleaseZipUrl(release),
+      }));
+    cachedApiReleases = { etag: res.headers.etag || null, releases };
+    return { ok: true, releases };
+  }
+  return { ok: false, statusCode: res.statusCode };
+}
+
+async function fetchReleasesFromAtom() {
+  const res = await fetchText(RELEASES_ATOM_URL, { Accept: "application/atom+xml, application/xml" });
+  if (res.statusCode !== 200) {
+    throw new Error(`获取 GitHub Releases 列表失败: HTTP ${res.statusCode}`);
+  }
+  return parseReleasesAtom(res.body);
+}
+
+async function fetchReleaseZipFromAssetsPage(tagName) {
+  const url = `https://github.com/${GITHUB_REPO}/releases/expanded_assets/${encodeURIComponent(tagName)}`;
+  const res = await fetchText(url, { Accept: "text/html" });
+  if (res.statusCode !== 200) {
+    throw new Error(`获取更新包地址失败: HTTP ${res.statusCode}`);
+  }
+  return pickReleaseZipFromHtml(res.body);
+}
+
+async function checkBiliLoaderUpdate({ channel } = {}) {
+  const current = BiliLoader.versions.bili_loader;
+  const resolvedChannel = normalizeUpdateChannel(channel, current);
+
+  let published;
+  const apiResult = await fetchReleasesFromApi();
+  if (apiResult.ok) {
+    published = apiResult.releases;
+  } else if (apiResult.statusCode === 403 || apiResult.statusCode === 429) {
+    log.info(`[BiliLoader] GitHub API 返回 ${apiResult.statusCode}，回退到 Releases Atom 源`);
+    published = await fetchReleasesFromAtom();
+  } else {
+    throw new Error(`GitHub API 请求失败: HTTP ${apiResult.statusCode}`);
+  }
+
+  const target = pickTargetRelease(published, resolvedChannel);
+  if (!target) {
+    return {
+      hasUpdate: false,
+      channel: resolvedChannel,
+      hasPrerelease: published.some((release) => release.prerelease),
+      current,
+      latest: null,
+      body: "",
+      url: null,
+      zipUrl: null,
+    };
+  }
+
+  const hasNewer = compareVersions(current, target.tag_name) > 0;
+  let zipUrl = target.zipUrl;
+  if (hasNewer && !zipUrl) {
+    zipUrl = await fetchReleaseZipFromAssetsPage(target.tag_name);
+  }
+
+  return {
+    hasUpdate: Boolean(zipUrl) && hasNewer,
+    channel: resolvedChannel,
+    hasPrerelease: Boolean(target.prerelease),
+    current,
+    latest: target.tag_name,
+    body: target.body || "",
+    url: target.html_url,
+    zipUrl,
+  };
 }
 
 function extractZip(zipPath, destDir) {
@@ -367,9 +726,13 @@ function applyPendingUpdate(profilePath, homePath) {
 }
 
 module.exports = {
+  checkBiliLoaderUpdate,
   updateBiliLoader,
   applyPendingUpdate,
   validateUrl,
   extractZip,
   locateUpdateRoot,
+  parseReleasesAtom,
+  pickReleaseZipFromHtml,
+  compareVersions,
 };
