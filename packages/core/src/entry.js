@@ -37,7 +37,7 @@ if (globalConfig.enableMcpServer) {
   log(`MCP 调试端口已开启: ${globalConfig.mcpDebugPort || 9222}`);
 }
 
-// 初始化 BiliLoader 对象
+// 初始化目录和 IPC
 log("初始化中...");
 require("./init/main.js");
 

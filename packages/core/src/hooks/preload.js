@@ -1,4 +1,4 @@
-const { contextBridge, webFrame, ipcRenderer } = require("electron");
+const { webFrame, ipcRenderer } = require("electron");
 
 const isTrustedClientFrame = process.isMainFrame && (
   location.origin === "https://bilipc.bilibili.com" || location.protocol === "file:"
@@ -10,95 +10,92 @@ const isBilibiliWebFrame = location.protocol === "https:" && (
 // 仅在受信任客户端主帧或 B 站网页帧内运行，第三方页面与未知来源不注入任何脚本。
 if (!isTrustedClientFrame && !isBilibiliWebFrame) return;
 
-async function injectWorldScripts(entries) {
-  const activePluginIds = new Set();
-  for (const { id, sources, config } of entries) {
-    if (!id || !Array.isArray(sources) || sources.length === 0) continue;
-    const init = `window.__bililoader_pluginConfig__ ??= {};
-      window.__bililoader_pluginConfig__[${JSON.stringify(id)}] = ${JSON.stringify(config)};`;
-    try {
-      await webFrame.executeJavaScriptInIsolatedWorld(0, [{ code: [init, ...sources].join("\n;\n") }]);
-      activePluginIds.add(id);
-    } catch (error) {
-      console.error(`[BiliLoader] 插件 ${id} 页面脚本执行失败`, error);
+// 跨上下文传递函数，由 Electron 代理调用。只把各入口所需的能力传给它。
+async function loadFunction(world, code) {
+  const run = await webFrame.executeJavaScriptInIsolatedWorld(world, [{ code }]);
+  if (typeof run !== "function") throw new Error("脚本入口加载失败");
+  return run;
+}
+
+// 首屏脚本和普通页面脚本各自持有只读快照，配置变化时在原来的页面上下文中更新。
+const configUpdates = new Map();
+async function injectScripts({ id, sources, config }) {
+  const run = await loadFunction(0, `(current => {
+    const listeners = new Set();
+    const config = {
+      get: key => current[key],
+      onChange(listener) {
+        listeners.add(listener);
+        return () => listeners.delete(listener);
+      },
+    };
+    ((ctx) => {
+      ${sources.join("\n;\n")}
+    })({ config });
+    return next => {
+      current = next;
+      for (const listener of listeners) listener(current);
+    };
+  })`);
+  const update = run(config);
+  if (!configUpdates.has(id)) configUpdates.set(id, []);
+  configUpdates.get(id).push(update);
+}
+
+ipcRenderer.on("BiliLoader.configChanged", (_event, id, config) => {
+  for (const update of configUpdates.get(id) || []) {
+    try { update(config); } catch (error) {
+      console.error("[BiliLoader] 同步页面脚本配置失败", error);
     }
   }
-  return activePluginIds;
+});
+ipcRenderer.on("BiliLoader.pluginsStopped", (_event, ids) => {
+  for (const id of ids) configUpdates.delete(id);
+});
+
+async function injectEntries(channel) {
+  for (const entry of ipcRenderer.sendSync(channel)) {
+    try {
+      await injectScripts(entry);
+    } catch (error) {
+      console.error(`[BiliLoader] 插件 ${entry.id} 页面脚本执行失败`, error);
+    }
+  }
 }
 
 // 非受信任主帧（如直播间 iframe、活动页）仅注入只读 pageScripts，不暴露 BiliLoader API、插件 preload 或 renderer。
 if (!isTrustedClientFrame) {
-  const pageScripts = ipcRenderer.sendSync("BiliLoader.getPageScripts");
-  if (Array.isArray(pageScripts) && pageScripts.length > 0) {
-    injectWorldScripts(pageScripts).then((activePluginIds) => {
-      if (activePluginIds.size === 0) return;
-      ipcRenderer.on("BiliLoader.configChanged", (_event, pluginId, config) => {
-        if (!pluginId || !activePluginIds.has(pluginId)) return;
-        const code = `window.__bililoader_pluginConfig__=window.__bililoader_pluginConfig__||{};window.__bililoader_pluginConfig__[${JSON.stringify(pluginId)}]=${JSON.stringify(config)};`;
-        webFrame.executeJavaScriptInIsolatedWorld(0, [{ code }]).catch(() => {});
-      });
-    }).catch((error) => console.error("[BiliLoader] 注入页面脚本失败", error));
-  }
+  injectEntries("BiliLoader.getPageScripts").catch(error => console.error("[BiliLoader] 注入页面脚本失败", error));
   return;
 }
 
 // 框架内部脚本执行
-function runPreloadScript(content) {
-  const fn = new Function(
-    "require", "process", "Buffer", "global",
-    "setImmediate", "clearImmediate", "exports", "module",
-    content
-  );
-  const exports = {};
-  const module = { exports };
-  fn(require, process, Buffer, globalThis, setImmediate, clearImmediate, exports, module);
+async function loadCore(file) {
+  const response = await fetch("bililoader://root/src/" + file);
+  if (!response.ok) throw new Error(`加载 ${file} 失败: HTTP ${response.status}`);
+  const run = new Function("require", "module", await response.text());
+  const module = {};
+  run(require, module);
   return module.exports;
-}
-
-// 插件 preload 脚本执行
-function runPluginPreloadScript(content, context) {
-  const fn = new Function(
-    "contextBridge", "webFrame", "ipcRenderer",
-    "BiliLoader", "ctx",
-    "exports", "module",
-    content
-  );
-  const exports = {};
-  const module = { exports };
-  return fn(contextBridge, webFrame, ipcRenderer, globalThis.BiliLoader, context, exports, module);
 }
 
 // 先安装首屏过滤，再异步加载依赖 DOM、客户端桥接和 Vue 的插件。
 async function loadPreload() {
-  const isIndexPage = location.pathname === "/index.html"
-    || (location.protocol === "file:" && location.pathname.endsWith("/index.html"));
-  if (process.isMainFrame && isIndexPage) {
-    const scripts = ipcRenderer.sendSync("BiliLoader.documentStart");
-    if (Array.isArray(scripts) && scripts.length > 0) {
-      await injectWorldScripts(scripts);
-    }
-  }
-
-  const initRes = await fetch("bililoader://root/src/init/preload.js");
-  if (!initRes.ok) throw new Error(`加载 init/preload.js 失败: HTTP ${initRes.status}`);
-  const initialized = runPreloadScript(await initRes.text());
-  if (initialized === false) return false;
-
-  const loaderRes = await fetch("bililoader://root/src/plugin_loader/preload.js");
-  if (!loaderRes.ok) throw new Error(`加载 plugin_loader/preload.js 失败: HTTP ${loaderRes.status}`);
-  const loadPluginPreloads = runPreloadScript(await loaderRes.text());
-  await loadPluginPreloads(runPluginPreloadScript);
-  return true;
+  if (location.pathname.endsWith("/index.html")) await injectEntries("BiliLoader.documentStart");
+  const runtime = await loadCore("init/preload.js");
+  if (!runtime) return;
+  const loadPlugins = await loadCore("plugin_loader/preload.js");
+  return loadPlugins(runtime, injectScripts, loadFunction);
 }
 
 // 渲染插件依赖 preload 暴露的 API，两个事件的完成顺序不固定。
 const domReady = new Promise(resolve => {
   document.addEventListener("DOMContentLoaded", resolve, { once: true });
 });
-Promise.all([domReady, loadPreload()]).then(([, ok]) => {
-  if (ok === false) return;
-  const script = document.createElement("script");
-  script.type = "module";
-  script.src = "bililoader://root/src/renderer.js";
-  document.head.prepend(script);
+Promise.all([domReady, loadPreload()]).then(async ([, runtime]) => {
+  if (!runtime) return;
+  const start = await loadFunction(0, `(runtime =>
+    import("bililoader://root/src/renderer.js").then(module => module.start(runtime))
+  )`);
+  await start(runtime);
 }).catch(error => console.error("[BiliLoader] 加载 Preload 失败", error));

@@ -2,8 +2,7 @@
   if (window.__bililoader_stealth) return;
 
   // 检查配置是否启用
-  var pluginConfig = (window.__bililoader_pluginConfig__ && window.__bililoader_pluginConfig__["bililoader-extension"]) || {};
-  if (!pluginConfig["stealth-live"]) return;
+  if (!ctx.config.get("stealth-live")) return;
 
   window.__bililoader_stealth = true;
 

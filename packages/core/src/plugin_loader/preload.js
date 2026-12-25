@@ -1,97 +1,114 @@
-const { contextBridge, ipcRenderer, webFrame } = require("electron");
+const { ipcRenderer, webFrame } = require("electron");
 
-module.exports = async (runPluginPreloadScript) => {
-  const preloadErrors = {};
-  const stopped = new Set();
+// 0 是客户端页面，999 是 Electron 的 preload。插件各自在独立上下文执行。
+const FIRST_PLUGIN_WORLD = 1000;
+
+function preloadContext(plugin, bindings, signal) {
+  const { id, manifest } = plugin;
+  const { patch, onChange } = bindings.config;
+  return {
+    pluginId: id,
+    manifest,
+    onDispose(cleanup) {
+      if (signal.aborted) cleanup();
+      else signal.addEventListener("abort", () => cleanup(), { once: true });
+    },
+    ipc: bindings.ipc,
+    config: {
+      get(key) {
+        if (signal.aborted) throw new Error("插件已停止：" + id);
+        const result = ipcRenderer.sendSync("BiliLoader.preloadConfig", id);
+        if (result.error) throw new Error(result.error);
+        return result.config[key];
+      },
+      set: (key, value) => patch({ [key]: value }),
+      patch,
+      onChange,
+    },
+    insertCSS(css) {
+      if (signal.aborted) throw new Error("插件已停止：" + id);
+      const key = webFrame.insertCSS(css);
+      let active = true;
+      function remove() {
+        if (!active) return;
+        active = false;
+        signal.removeEventListener("abort", remove);
+        webFrame.removeInsertedCSS(key);
+      }
+      signal.addEventListener("abort", remove, { once: true });
+      return remove;
+    },
+  };
+}
+
+module.exports = async ({ plugins, pluginBindings, onPluginsStopped, management }, injectScripts, loadFunction) => {
   const controllers = new Map();
+  const failed = new Set();
   function stop(id) {
-    stopped.add(id);
+    failed.add(id);
     controllers.get(id)?.abort();
     controllers.delete(id);
   }
-  const unsubscribe = BiliLoader.api.onPluginsStopped(ids => ids.forEach(stop));
+  const unsubscribe = onPluginsStopped(ids => ids.forEach(stop));
+  const lifetime = new AbortController();
   window.addEventListener("pagehide", () => {
+    lifetime.abort();
     unsubscribe();
     for (const id of [...controllers.keys()].reverse()) stop(id);
   }, { once: true });
 
-  for (const pluginId of BiliLoader.pluginOrder) {
-    const plugin = BiliLoader.plugins[pluginId];
-    if (BiliLoader.pluginErrors[pluginId] || stopped.has(pluginId)) continue;
-    const failed = plugin.manifest.dependencies?.find(id => preloadErrors[id]);
-    if (failed) {
-      preloadErrors[pluginId] = { message: "依赖预加载失败：" + failed };
+  const entries = [];
+  for (const [index, plugin] of plugins.entries()) {
+    if (lifetime.signal.aborted) return;
+    const { id, manifest, preload, renderer } = plugin;
+    const entry = { id, manifest, renderer, error: plugin.error };
+    entries.push(entry);
+    const dependency = manifest.dependencies?.find(dep => failed.has(dep));
+    if (dependency) entry.error = "依赖预加载失败：" + dependency;
+    if (entry.error || failed.has(id)) {
+      stop(id);
       continue;
     }
-    const preloadPath = plugin.path?.injects?.preload;
-    if (preloadPath) {
-      try {
-        const response = await fetch(`bililoader:///${preloadPath}`);
-        if (!response.ok) throw new Error(`加载插件 preload 失败: HTTP ${response.status}`);
-        const code = await response.text();
-        if (stopped.has(pluginId)) continue;
+    if (!preload && !renderer) continue;
+    const controller = new AbortController();
+    controllers.set(id, controller);
+    const { signal } = controller;
+    const bindings = pluginBindings(id, signal);
+    if (renderer) Object.assign(entry, bindings);
+    if (!preload) continue;
+    try {
+      const response = await fetch(`bililoader:///${preload}`, { signal });
+      if (!response.ok) throw new Error("加载插件 preload 失败: HTTP " + response.status);
+      const code = await response.text();
+      if (signal.aborted) continue;
+      const run = await loadFunction(FIRST_PLUGIN_WORLD + index, `(bridge => {
         const controller = new AbortController();
-        controllers.set(pluginId, controller);
-        const { signal } = controller;
-        await runPluginPreloadScript(code, {
-          pluginId,
-          manifest: plugin.manifest,
-          signal,
-          onDispose(cleanup) {
-            if (signal.aborted) cleanup();
-            else signal.addEventListener("abort", () => cleanup(), { once: true });
-          },
-          ipc: {
-            invoke: (method, ...args) => ipcRenderer.invoke("BiliLoader.plugin." + pluginId, method, ...args),
-          },
-          config: {
-            get: key => ipcRenderer.sendSync("BiliLoader.readPluginConfig", pluginId)[key],
-            set: (key, value) => BiliLoader.api.patchConfig(pluginId, { [key]: value }),
-            patch: changes => BiliLoader.api.patchConfig(pluginId, changes),
-            onChange(listener) {
-              if (signal.aborted) throw new Error("插件已停止：" + pluginId);
-              const off = BiliLoader.api.onConfigChanged((id, config) => {
-                if (id === pluginId) listener(config);
-              });
-              signal.addEventListener("abort", off, { once: true });
-              return () => {
-                signal.removeEventListener("abort", off);
-                off();
-              };
-            },
-          },
-        });
-      } catch (e) {
-        stop(pluginId);
-        preloadErrors[pluginId] = { message: e.message || "Unknown error", stack: e.stack || "" };
-      }
+        bridge.onDispose(() => controller.abort());
+        return (async ctx => {
+          "use strict";
+          ${code}
+        })({ ...bridge, signal: controller.signal });
+      })`);
+      if (!signal.aborted) await run(preloadContext(plugin, bindings, signal));
+    } catch (error) {
+      if (signal.aborted) continue;
+      stop(id);
+      entry.error = "preload：" + (error.message || String(error));
+      console.error("[BiliLoader] " + id, error);
     }
   }
 
-  // pageScripts：由主进程统一读取并注入 config + 脚本到 page world
-  const pageScripts = ipcRenderer.sendSync("BiliLoader.getPageScripts");
-  if (Array.isArray(pageScripts)) {
-    for (const { id, sources, config } of pageScripts) {
-      if (!id || stopped.has(id) || preloadErrors[id] || !Array.isArray(sources) || sources.length === 0) continue;
-      try {
-        const configCode = `window.__bililoader_pluginConfig__=window.__bililoader_pluginConfig__||{};window.__bililoader_pluginConfig__[${JSON.stringify(id)}]=${JSON.stringify(config)};`;
-        await webFrame.executeJavaScriptInIsolatedWorld(0, [
-          { code: configCode },
-          ...sources.map((code) => ({ code })),
-        ]);
-      } catch (e) {
-        stop(id);
-        preloadErrors[id] = { message: e.message || "Unknown error", stack: e.stack || "" };
-      }
+  if (lifetime.signal.aborted) return;
+  const scripts = ipcRenderer.sendSync("BiliLoader.getPageScripts");
+  for (const script of scripts) {
+    if (failed.has(script.id)) continue;
+    try {
+      await injectScripts(script);
+    } catch (error) {
+      stop(script.id);
+      entries.find(entry => entry.id === script.id).error = "pageScripts：" + (error.message || String(error));
+      console.error("[BiliLoader] 页面脚本执行失败", error);
     }
   }
-
-  contextBridge.exposeInMainWorld("BiliLoaderPreloadErrors", preloadErrors);
-
-  // 配置变更广播（仅同步插件级配置到 page world，不同步框架全局配置）
-  ipcRenderer.on("BiliLoader.configChanged", (_event, pluginId, config) => {
-    if (!pluginId || stopped.has(pluginId) || BiliLoader.pluginErrors[pluginId]) return;
-    const code = `window.__bililoader_pluginConfig__=window.__bililoader_pluginConfig__||{};window.__bililoader_pluginConfig__[${JSON.stringify(pluginId)}]=${JSON.stringify(config)};`;
-    webFrame.executeJavaScriptInIsolatedWorld(0, [{ code }]);
-  });
+  return { plugins: entries, onPluginsStopped, management };
 };

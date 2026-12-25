@@ -2,24 +2,19 @@
   if (window.__bililoader_feedFilter) return;
   window.__bililoader_feedFilter = true;
 
-  var PLUGIN_ID = 'bililoader-extension';
   var FEED_API = 'top/feed/rcmd';
   var origFetch = window.fetch;
-
-  function cfg() {
-    return (window.__bililoader_pluginConfig__ && window.__bililoader_pluginConfig__[PLUGIN_ID]) || {};
-  }
 
   window.fetch = function (url) {
     var result = origFetch.apply(this, arguments);
     if (typeof url !== 'string' || url.indexOf(FEED_API) < 0) return result;
 
-    var c = cfg();
-    var hasAnyFilter = c["filter-ad"] || c["filter-rocket-ad"] ||
-      (c["filter-title"] && c["filter-title"].length > 0) ||
-      (c["filter-reason"] && c["filter-reason"].length > 0) ||
-      (c["filter-uid"] && c["filter-uid"].length > 0) ||
-      (c["filter-upname"] && c["filter-upname"].length > 0);
+    const { get } = ctx.config;
+    var hasAnyFilter = get("filter-ad") || get("filter-rocket-ad") ||
+      get("filter-title")?.length ||
+      get("filter-reason")?.length ||
+      get("filter-uid")?.length ||
+      get("filter-upname")?.length;
 
     if (!hasAnyFilter) return result;
 
@@ -30,14 +25,14 @@
           data.data.item = data.data.item.filter(function (item) {
             if (item.goto === 'ad' && item.business_info) {
               var isPromotedVideo = !!(item.business_info.archive && item.business_info.archive.aid);
-              if (isPromotedVideo && c["filter-rocket-ad"]) return false;
-              if (!isPromotedVideo && c["filter-ad"]) return false;
+              if (isPromotedVideo && get("filter-rocket-ad")) return false;
+              if (!isPromotedVideo && get("filter-ad")) return false;
             }
             if (item.goto !== 'ad') {
-              if (matchList(item.title, c["filter-title"], c["filter-title-regex"])) return false;
-              if (matchList(item.rcmd_reason && item.rcmd_reason.content, c["filter-reason"], c["filter-reason-regex"])) return false;
-              if (c["filter-uid"] && c["filter-uid"].length > 0 && item.owner && c["filter-uid"].indexOf(String(item.owner.mid)) >= 0) return false;
-              if (matchList(item.owner && item.owner.name, c["filter-upname"], c["filter-upname-regex"])) return false;
+              if (matchList(item.title, get("filter-title"), get("filter-title-regex"))) return false;
+              if (matchList(item.rcmd_reason && item.rcmd_reason.content, get("filter-reason"), get("filter-reason-regex"))) return false;
+              if (get("filter-uid")?.length && item.owner && get("filter-uid").indexOf(String(item.owner.mid)) >= 0) return false;
+              if (matchList(item.owner && item.owner.name, get("filter-upname"), get("filter-upname-regex"))) return false;
             }
             return true;
           });

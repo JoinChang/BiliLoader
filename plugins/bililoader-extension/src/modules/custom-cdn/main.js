@@ -5,15 +5,15 @@ const MEDIA_PATTERNS = [
   "*://*.bilivideo.cn/*",
 ];
 
-exports.register = ({ webRequest, readConfig }) => {
+exports.register = ({ webRequest, config }) => {
   webRequest.addRule({
-    enabled: () => !!readConfig()["custom-cdn-live"],
+    enabled: () => !!config.get("custom-cdn-live"),
     patterns: MEDIA_PATTERNS,
     handler: (details) => {
       const url = new URL(details.url);
       if (!url.pathname.includes("/live-bvc/")) return;
 
-      const target = readConfig()["custom-cdn-live"];
+      const target = config.get("custom-cdn-live");
       if (!target || url.hostname === target) return;
 
       url.protocol = "https:";

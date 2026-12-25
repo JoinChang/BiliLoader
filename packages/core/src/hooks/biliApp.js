@@ -1,3 +1,4 @@
+const { readConfig } = require("../init/config.js");
 const log = require("../init/clientLog.js");
 const { installUpdateHook } = require("./clientUpdate.js");
 
@@ -21,7 +22,7 @@ function blockAutoUpdate({ configService, updateService }) {
 }
 
 exports.observeBiliApp = (onReady) => {
-  const { blockAppUpdate = true } = BiliLoader.api.readConfig();
+  const { blockAppUpdate = true } = readConfig();
   function initialize(app) {
     if (process.platform === "win32") {
       try {

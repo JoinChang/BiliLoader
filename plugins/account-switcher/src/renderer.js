@@ -1,12 +1,11 @@
 // 运行在 Electron 渲染进程下的页面脚本
 
-const api = window.__account_switcher__;
-
-let assets = null;
+let ipc;
 let icons = {};
 
 export const onReady = async (ctx) => {
-  assets = ctx.assets;
+  ipc = ctx.ipc;
+  const { assets } = ctx;
   icons = {
     check: await assets.text("check.svg"),
     logout: await assets.text("logout.svg"),
@@ -30,8 +29,8 @@ function showAccountDialog() {
   }
 
   async function refresh() {
-    accounts = await api.getAccounts();
-    currentMid = await api.getCurrentMid();
+    accounts = await ipc.invoke("getAccounts");
+    currentMid = await ipc.invoke("getCurrentMid");
   }
 
   function renderDialog() {
@@ -48,10 +47,8 @@ function showAccountDialog() {
             content: `切换到「${account.uname}」需要重启客户端，是否继续？`,
             confirmText: "切换并重启",
             onConfirm: () => {
-              api.switchAccount(account.mid).then(result => {
-                if (result.success) {
-                  BiliLoader.api.relaunch();
-                } else {
+              ipc.invoke("switchAccount", account.mid).then(result => {
+                if (!result.success) {
                   new Notification({ title: "切换失败", content: result.error || "未知错误" }).show();
                 }
               });
@@ -83,7 +80,7 @@ function showAccountDialog() {
                   danger: true,
                   onConfirm: async () => {
                     hide();
-                    await api.removeAccount(account.mid);
+                    await ipc.invoke("removeAccount", account.mid);
                     showAccountDialog();
                   },
                 }).show();
@@ -100,7 +97,7 @@ function showAccountDialog() {
           title: "添加账号",
           content: "添加新账号后需要重启客户端，是否继续？",
           confirmText: "继续",
-          onConfirm: async () => { await api.addAccount(); },
+          onConfirm: async () => { await ipc.invoke("addAccount"); },
         }).show();
       },
     }, [
@@ -141,7 +138,7 @@ async function injectAccountSwitcher() {
   if (loginItem.querySelector(".bl-account-switcher")) return;
 
   // 游客状态不显示
-  const currentMid = await api.getCurrentMid();
+  const currentMid = await ipc.invoke("getCurrentMid");
   if (!currentMid) return;
 
   const container = document.createElement("div");
@@ -155,7 +152,7 @@ async function injectAccountSwitcher() {
     onClick: () => showAccountDialog(),
   }), container);
 
-  api.saveCurrentAccount();
+  ipc.invoke("saveCurrentAccount");
 }
 
 function injectStyles() {

@@ -1,5 +1,6 @@
 import { rendererErrors } from "../../plugin_loader/renderer.js";
 import { Toast } from "../components/index.js";
+import { renderDownloadProgress } from "./DownloadProgress.js";
 import { showPluginInstallDialog } from "./PluginInstallDialog.js";
 import { renderDropdown } from "../components/Select.js";
 
@@ -181,7 +182,7 @@ function renderChevron(expanded) {
   ]);
 }
 
-export function mountPluginsView(container, { config }) {
+export function mountPluginsView(container, { config, management }) {
   const { h, render, reactive } = Vue;
   const VButton = app.__vue_app__.component("VButton");
   const VCheckbox = app.__vue_app__.component("VCheckbox");
@@ -207,7 +208,7 @@ export function mountPluginsView(container, { config }) {
     installedSort: "default",
     checkingUpdates: false,
     updates: {},
-    updatingIds: {},
+    installing: {},
     togglingIds: {},
     error: null,
 
@@ -221,7 +222,6 @@ export function mountPluginsView(container, { config }) {
     registryQuery: "",
     registryFilter: "all",
     registrySort: "default",
-    installingItemKey: null,
   });
 
   function syncConfig() {
@@ -250,28 +250,41 @@ export function mountPluginsView(container, { config }) {
     }
   }
 
+  let refreshSequence = 0;
+  let checkSequence = 0;
+
+  function invalidateUpdate(id) {
+    checkSequence++;
+    const next = { ...state.updates };
+    delete next[id];
+    state.updates = next;
+  }
+
   async function refreshPlugins() {
+    const request = ++refreshSequence;
     try {
-      const data = await BiliLoader.api.listPlugins();
-      const preloadErrors = window.BiliLoaderPreloadErrors || {};
+      const data = await management.listPlugins();
+      if (request !== refreshSequence) return;
       state.globalEnabled = data.globalEnabled;
       state.plugins = data.plugins.map((plugin) => ({
         ...plugin,
-        error: plugin.error || rendererErrors[plugin.id] || preloadErrors[plugin.id]?.message || null,
+        error: plugin.error || rendererErrors[plugin.id] || null,
       }));
+      const installed = buildInstalledIndex(state.plugins);
+      for (const [id, info] of Object.entries(state.updates)) {
+        if (installed[id]?.version !== info.currentVersion) delete state.updates[id];
+      }
       state.error = null;
       for (const [url, entry] of Object.entries(state.registryStates)) {
         if (!entry.data || entry.loading) continue;
-        const stale = entry.data.plugins.some(item => {
-          const installed = state.plugins.find(p => p.id === item.id && !p.uninstalled);
-          return (installed?.version || null) !== item.currentVersion;
-        });
+        const stale = entry.data.plugins.some(item =>
+          (installed[item.id]?.version || null) !== item.currentVersion);
         if (stale) loadRegistry(url);
       }
     } catch (error) {
-      state.error = error.message || String(error);
+      if (request === refreshSequence) state.error = error.message || String(error);
     } finally {
-      state.loading = false;
+      if (request === refreshSequence) state.loading = false;
     }
   }
 
@@ -279,12 +292,11 @@ export function mountPluginsView(container, { config }) {
     if (state.togglingIds[plugin.id]) return;
     state.togglingIds = { ...state.togglingIds, [plugin.id]: true };
     try {
-      const data = await BiliLoader.api.setPluginEnabled(plugin.id, nextEnabled);
-      const preloadErrors = window.BiliLoaderPreloadErrors || {};
+      const data = await management.setPluginEnabled(plugin.id, nextEnabled);
       state.globalEnabled = data.globalEnabled;
       state.plugins = data.plugins.map((item) => ({
         ...item,
-        error: item.error || rendererErrors[item.id] || preloadErrors[item.id]?.message || null,
+        error: item.error || rendererErrors[item.id] || null,
       }));
     } catch (error) {
       Toast.show({ content: `切换失败：${error.message || error}`, duration: 3000 });
@@ -302,10 +314,12 @@ export function mountPluginsView(container, { config }) {
       Toast.show({ content: "当前没有可检查更新的远端插件" });
       return;
     }
+    const request = ++checkSequence;
     state.checkingUpdates = true;
     try {
-      const results = await BiliLoader.api.checkPluginUpdate();
-      state.updates = results || {};
+      const results = await management.checkPluginUpdate();
+      if (request !== checkSequence) return;
+      state.updates = results;
       const values = Object.values(state.updates);
       const found = values.filter((item) => item.hasUpdate).length;
       const failed = values.filter((item) => item.error).length;
@@ -317,50 +331,53 @@ export function mountPluginsView(container, { config }) {
         Toast.show({ content: "所有远端插件均已是最新版本" });
       }
     } catch (error) {
+      if (request !== checkSequence) return;
       Toast.show({ content: `检查更新失败：${error.message || error}`, duration: 3000 });
     } finally {
       state.checkingUpdates = false;
     }
   }
 
-  async function handleUpdatePlugin(plugin) {
-    const updateInfo = state.updates[plugin.id];
-    if (!updateInfo || state.updatingIds[plugin.id]) return;
-    state.updatingIds = { ...state.updatingIds, [plugin.id]: true };
+  async function handleInstall(item, registry = false) {
+    const key = item.id || item.downloadUrl || item.repository;
+    if (state.installing[key]) return;
+    const task = reactive({ registryUrl: registry ? item.registryUrl : null, progress: null });
+    state.installing = { ...state.installing, [key]: task };
+    const progress = value => { task.progress = value; };
     try {
-      const payload = updateInfo.registryUrl
-        ? {
-            downloadUrl: updateInfo.downloadUrl,
-            repository: updateInfo.repository,
-            registryUrl: updateInfo.registryUrl,
-          }
-        : (updateInfo.source || updateInfo.downloadUrl);
-      const result = await BiliLoader.api.installPluginFromRemote(payload, {
-        expectedId: plugin.id,
-        expectedVersion: updateInfo.latestVersion,
-        currentVersion: updateInfo.currentVersion,
-      });
+      let result;
+      if (registry) {
+        result = await management.installPluginFromRemote({
+          id: item.id,
+          version: item.version,
+          currentVersion: item.currentVersion,
+          downloadUrl: item.downloadUrl,
+          repository: item.repository,
+          registryUrl: item.registryUrl,
+        }, progress);
+      } else {
+        result = await management.updatePlugin(item.id, {
+          expectedVersion: item.latestVersion,
+          currentVersion: item.currentVersion,
+        }, progress);
+      }
       if (result.canceled) return;
-      const nextUpdates = { ...state.updates };
-      delete nextUpdates[plugin.id];
-      state.updates = nextUpdates;
+      invalidateUpdate(result.id);
       await refreshPlugins();
-      Toast.show({ content: `已更新「${result.name}」至 v${result.version}` });
+      Toast.show({ content: `已${result.updated ? "更新" : "安装"}「${result.name}」v${result.version}` });
     } catch (error) {
-      Toast.show({ content: `更新失败：${error.message || error}`, duration: 3500 });
+      Toast.show({ content: `${registry ? "安装" : "更新"}失败：${error.message || error}`, duration: 3500 });
     } finally {
-      const nextUpdating = { ...state.updatingIds };
-      delete nextUpdating[plugin.id];
-      state.updatingIds = nextUpdating;
+      const next = { ...state.installing };
+      delete next[key];
+      state.installing = next;
     }
   }
 
   function handleUninstall(plugin) {
     showUninstallDialog(plugin, async ({ removeData }) => {
-      const result = await BiliLoader.api.uninstallPlugin(plugin.id, { removeData });
-      const nextUpdates = { ...state.updates };
-      delete nextUpdates[plugin.id];
-      state.updates = nextUpdates;
+      const result = await management.uninstallPlugin(plugin.id, { removeData });
+      invalidateUpdate(plugin.id);
       await refreshPlugins();
       Toast.show({
         content: result.restoredBuiltin
@@ -376,36 +393,18 @@ export function mountPluginsView(container, { config }) {
     const existing = state.registryStates[targetUrl];
     if (existing?.loading) return existing.data || null;
 
-    state.registryStates = {
-      ...state.registryStates,
-      [targetUrl]: {
-        loading: true,
-        error: null,
-        data: existing?.data || null,
-      },
-    };
+    // 移除或重新添加插件源后，旧请求只能更新已经脱离界面的对象。
+    const request = reactive({ loading: true, error: null, data: existing?.data || null });
+    state.registryStates = { ...state.registryStates, [targetUrl]: request };
     try {
-      const data = await BiliLoader.api.fetchPluginRegistry(targetUrl);
-      state.registryStates = {
-        ...state.registryStates,
-        [targetUrl]: {
-          loading: false,
-          error: null,
-          data,
-        },
-      };
-      return data;
+      request.data = await management.fetchPluginRegistry(targetUrl);
     } catch (error) {
-      state.registryStates = {
-        ...state.registryStates,
-        [targetUrl]: {
-          loading: false,
-          error: error.message || String(error),
-          data: null,
-        },
-      };
-      return null;
+      request.data = null;
+      request.error = error.message || String(error);
+    } finally {
+      request.loading = false;
     }
+    return request.data;
   }
 
   function ensureRegistriesLoaded() {
@@ -429,7 +428,7 @@ export function mountPluginsView(container, { config }) {
     state.addingRegistry = true;
     state.addRegistryError = null;
     try {
-      const data = await BiliLoader.api.fetchPluginRegistry(url);
+      const data = await management.fetchPluginRegistry(url);
       const normalizedUrl = data.url;
       state.registryStates = {
         ...state.registryStates,
@@ -464,31 +463,6 @@ export function mountPluginsView(container, { config }) {
       ...state.expandedRegistries,
       [url]: !state.expandedRegistries[url],
     };
-  }
-
-  async function handleInstallRegistryItem(item) {
-    const itemKey = item.id || item.downloadUrl || item.repository || item.name;
-    if (state.installingItemKey) return;
-    state.installingItemKey = itemKey;
-    try {
-      const payload = {
-        expectedId: item.id || null,
-        downloadUrl: item.downloadUrl,
-        repository: item.repository,
-        registryUrl: item.registryUrl,
-      };
-      const result = await BiliLoader.api.installPluginFromRemote(payload, {
-        expectedVersion: item.version,
-        currentVersion: item.currentVersion,
-      });
-      if (result.canceled) return;
-      await refreshPlugins();
-      Toast.show({ content: `已${result.updated ? "更新" : "安装"}「${result.name}」v${result.version}` });
-    } catch (error) {
-      Toast.show({ content: `安装失败：${error.message || error}`, duration: 3500 });
-    } finally {
-      state.installingItemKey = null;
-    }
   }
 
   function switchSubTab(tab) {
@@ -573,8 +547,9 @@ export function mountPluginsView(container, { config }) {
 
   function getRegistryItemStatus(item, installedById) {
     const installed = item.id ? installedById[item.id] : null;
-    const hasUpdate = Boolean(installed && installed.version === item.currentVersion && item.hasUpdate);
-    return { installed, hasUpdate };
+    const differentSource = Boolean(installed && installed.installSource?.registryUrl !== item.registryUrl);
+    const hasUpdate = Boolean(installed && !differentSource && installed.version === item.currentVersion && item.hasUpdate);
+    return { installed, hasUpdate, differentSource };
   }
 
   function matchesRegistryFilter(item, filter, installedById) {
@@ -610,7 +585,8 @@ export function mountPluginsView(container, { config }) {
 
   function renderPluginCard(plugin) {
     const updateInfo = state.updates[plugin.id];
-    const isUpdating = Boolean(state.updatingIds[plugin.id]);
+    const task = state.installing[plugin.id];
+    const isUpdating = task?.registryUrl === null;
     const isToggling = Boolean(state.togglingIds[plugin.id]);
     const metaParts = [plugin.id];
     if (plugin.pendingRestart && plugin.loadedVersion && plugin.loadedVersion !== plugin.version) {
@@ -656,7 +632,7 @@ export function mountPluginsView(container, { config }) {
           homepageUrl && h("a", {
             class: "bl-plugin-link",
             href: "javascript:void(0)",
-            onClick: () => BiliLoader.api.openExternal(homepageUrl),
+            onClick: () => management.openExternal(homepageUrl),
           }, "主页"),
         ]),
         !plugin.error && plugin.missingDependencies?.length > 0 && h("p", { class: "bl-plugin-notice is-warn" },
@@ -665,6 +641,7 @@ export function mountPluginsView(container, { config }) {
           `${plugin.pendingError}。下次启动时将重试。`),
         plugin.error && h("p", { class: "bl-plugin-notice is-error" },
           `加载错误：${plugin.error}`),
+        isUpdating && task.progress && renderDownloadProgress(task.progress),
         updateInfo?.error && h("p", { class: "bl-plugin-notice is-warn" },
           `检查更新失败：${updateInfo.error}`),
       ]),
@@ -673,13 +650,13 @@ export function mountPluginsView(container, { config }) {
           text: isUpdating ? "更新中..." : `更新 ${updateInfo.latestVersion}`,
           size: "small",
           type: "pink",
-          disabled: isUpdating,
-          onClick: () => handleUpdatePlugin(plugin),
+          disabled: Boolean(task),
+          onClick: () => handleInstall(updateInfo),
         }),
         !plugin.uninstalled && h(VButton, {
           text: "目录",
           size: "small",
-          onClick: () => BiliLoader.api.openPluginFolder(plugin.id).catch((err) => {
+          onClick: () => management.openPluginFolder(plugin.id).catch((err) => {
             Toast.show({ content: err.message || "打开目录失败" });
           }),
         }),
@@ -688,6 +665,7 @@ export function mountPluginsView(container, { config }) {
           size: "small",
           type: "danger",
           plain: true,
+          disabled: Boolean(task),
           onClick: () => handleUninstall(plugin),
         }),
       ]),
@@ -834,13 +812,15 @@ export function mountPluginsView(container, { config }) {
     ]);
   }
 
-  function renderRegistryPluginRow(item, installedById) {
-    const itemKey = `${item.registryUrl || ""}:${item.id || item.downloadUrl || item.repository || item.name}`;
-    const { installed, hasUpdate } = getRegistryItemStatus(item, installedById);
-    const isBusy = state.installingItemKey === (item.id || item.downloadUrl || item.repository || item.name);
-    const actionText = isBusy
-      ? "处理中..."
-      : (hasUpdate ? "更新" : (installed ? "重装" : "安装"));
+  function renderRegistryPluginRow(item, installedById, index) {
+    const itemKey = `${item.registryUrl}:${item.id || item.downloadUrl || item.repository}:${index}`;
+    const { installed, hasUpdate, differentSource } = getRegistryItemStatus(item, installedById);
+    const task = state.installing[item.id || item.downloadUrl || item.repository];
+    const isBusy = task?.registryUrl === item.registryUrl;
+    let actionText = installed ? "重装" : "安装";
+    if (hasUpdate) actionText = "更新";
+    if (differentSource) actionText = "切换来源";
+    if (isBusy) actionText = "处理中...";
 
     const metaParts = [];
     if (item.id) metaParts.push(item.id);
@@ -853,10 +833,12 @@ export function mountPluginsView(container, { config }) {
         h("div", { class: "bl-plugin-title-row" }, [
           h("span", { class: "bl-plugin-name text1" }, item.name),
           item.version && h("span", { class: "bl-plugin-version text3" }, `v${item.version.replace(/^v/i, "")}`),
-          installed && !hasUpdate && h("span", { class: "bl-plugin-tag" }, "已安装"),
+          installed && !hasUpdate && h("span", { class: "bl-plugin-tag" }, differentSource ? "已从其他来源安装" : "已安装"),
           hasUpdate && h("span", { class: "bl-plugin-tag is-warn" }, "可更新"),
         ]),
         item.description && h("p", { class: "bl-plugin-desc text2" }, item.description),
+        item.error && h("p", { class: "bl-plugin-notice is-error" }, item.error),
+        isBusy && task.progress && renderDownloadProgress(task.progress),
         (() => {
           const safeHomepage = toSafeHttpUrl(item.homepage);
           return (metaParts.length > 0 || safeHomepage) && h("div", { class: "bl-plugin-meta text3" }, [
@@ -864,7 +846,7 @@ export function mountPluginsView(container, { config }) {
             safeHomepage && h("a", {
               class: "bl-plugin-link",
               href: "javascript:void(0)",
-              onClick: () => BiliLoader.api.openExternal(safeHomepage),
+              onClick: () => management.openExternal(safeHomepage),
             }, "主页"),
           ]);
         })(),
@@ -874,8 +856,8 @@ export function mountPluginsView(container, { config }) {
           text: actionText,
           size: "small",
           type: (!installed || hasUpdate) ? "pink" : undefined,
-          disabled: Boolean(state.installingItemKey),
-          onClick: () => handleInstallRegistryItem(item),
+          disabled: Boolean(task || item.error),
+          onClick: () => handleInstall(item, true),
         }),
       ]),
     ]);
@@ -964,7 +946,7 @@ export function mountPluginsView(container, { config }) {
             ])]
           : filtered.length === 0
             ? [h("div", { class: "bl-provider-message text3" }, "该插件源暂无可用插件")]
-            : filtered.map((item) => renderRegistryPluginRow(item, installedById))),
+            : filtered.map((item, index) => renderRegistryPluginRow(item, installedById, index))),
     ]);
   }
 
@@ -1117,7 +1099,13 @@ export function mountPluginsView(container, { config }) {
               h(VButton, {
                 text: "安装插件",
                 type: "pink",
-                onClick: () => showPluginInstallDialog({ onInstalled: refreshPlugins }),
+                onClick: () => showPluginInstallDialog({
+                  management,
+                  onInstalled: result => {
+                    invalidateUpdate(result.id);
+                    return refreshPlugins();
+                  },
+                }),
               }),
               h(VButton, {
                 text: state.checkingUpdates ? "检查中..." : "检查更新",
@@ -1126,7 +1114,7 @@ export function mountPluginsView(container, { config }) {
               }),
               h(VButton, {
                 text: "打开目录",
-                onClick: () => BiliLoader.api.openPluginFolder().catch((err) => {
+                onClick: () => management.openPluginFolder().catch((err) => {
                   Toast.show({ content: err.message || "打开目录失败" });
                 }),
               }),
@@ -1148,7 +1136,7 @@ export function mountPluginsView(container, { config }) {
               size: "small",
               type: "pink",
               plain: true,
-              onClick: () => BiliLoader.api.relaunch(),
+              onClick: () => management.relaunch(),
             }),
           ]),
           state.activeSubTab === "installed" ? renderInstalledPane() : renderRegistryPane(),

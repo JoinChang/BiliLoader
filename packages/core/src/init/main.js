@@ -1,18 +1,16 @@
 const electron = require("electron");
 const log = require("./clientLog.js");
-const path = require("path");
-const pkg = require("../../package.json");
+const BiliLoader = require("./runtime.js");
 
-const { ensureDirectories, readConfig, writeConfig, patchConfig } = require("./config.js");
+const { ensureDirectories, readConfig, patchConfig } = require("./config.js");
 // 从 beta.2 升级时，旧入口在覆盖文件前已经缓存了缺少完整性校验的更新器。
 const updaterPath = require.resolve("./updater.js");
 if (require.cache[updaterPath] && !require.cache[updaterPath].exports.verifyPendingManifest) {
   delete require.cache[updaterPath];
 }
 const { checkBiliLoaderUpdate, updateBiliLoader } = require("./updater.js");
-const { getProfilePath } = require("./paths.js");
 const {
-  isTrustedAppUrl,
+  isClientIndex,
   isTrustedMainFrame,
   assertTrustedMainFrame,
   validateExternalUrl,
@@ -22,133 +20,12 @@ const {
   setPluginEnabled,
   installPluginFromRemote,
   installPluginFromLocal,
+  updatePlugin,
   uninstallPlugin,
   checkPluginUpdate,
   fetchPluginRegistry,
   openPluginFolder,
 } = require("../plugin_loader/manager.js");
-
-// 路径
-const CORE_DIR = path.resolve(__dirname, "../..");
-const BILILOADER_ROOT = path.resolve(CORE_DIR, "../..");
-const BILILOADER_PROFILE = getProfilePath();
-const clientRoot = electron.app.getAppPath();
-
-// 通用缓存（带键长度、单条体积、总容量与条目数上限）
-const MAX_CACHE_ENTRIES = 256;
-const MAX_CACHE_KEY_LENGTH = 256;
-const MAX_CACHE_VALUE_BYTES = 1024 * 1024;
-const MAX_CACHE_TOTAL_BYTES = 16 * 1024 * 1024;
-const _cache = new Map();
-let _cacheBytes = 0;
-
-function setCache(key, value) {
-  if (typeof key !== "string" || key.length === 0 || key.length > MAX_CACHE_KEY_LENGTH) {
-    throw new Error("无效的缓存键");
-  }
-  const existing = _cache.get(key);
-  if (value === undefined) {
-    if (existing) {
-      _cacheBytes -= existing.size;
-      _cache.delete(key);
-    }
-    return true;
-  }
-  let serialized;
-  try {
-    serialized = JSON.stringify(value);
-  } catch {
-    throw new Error("缓存值无法序列化");
-  }
-  if (typeof serialized !== "string") {
-    throw new Error("缓存值无法序列化");
-  }
-  const size = Buffer.byteLength(serialized, "utf8");
-  if (size > MAX_CACHE_VALUE_BYTES) {
-    throw new Error(`缓存值超过大小上限（最大 ${Math.round(MAX_CACHE_VALUE_BYTES / 1024)}KB）`);
-  }
-  if (existing) {
-    _cacheBytes -= existing.size;
-    _cache.delete(key);
-  }
-  while (_cache.size >= MAX_CACHE_ENTRIES || _cacheBytes + size > MAX_CACHE_TOTAL_BYTES) {
-    const oldestKey = _cache.keys().next().value;
-    if (oldestKey === undefined) break;
-    const oldest = _cache.get(oldestKey);
-    _cacheBytes -= oldest.size;
-    _cache.delete(oldestKey);
-  }
-  _cache.set(key, { value, size });
-  _cacheBytes += size;
-  return true;
-}
-
-function getCache(key) {
-  if (typeof key !== "string" || key.length === 0 || key.length > MAX_CACHE_KEY_LENGTH) {
-    return undefined;
-  }
-  return _cache.get(key)?.value;
-}
-
-function emitUpdateProgress(progress) {
-  for (const wc of electron.webContents.getAllWebContents()) {
-    if (!wc.isDestroyed() && isTrustedAppUrl(wc.mainFrame?.url || wc.getURL())) {
-      wc.send("BiliLoader.updateProgress", progress);
-    }
-  }
-}
-
-// BiliLoader 对象
-const BiliLoader = {
-  path: {
-    root: CORE_DIR,
-    home: BILILOADER_ROOT,
-    profile: BILILOADER_PROFILE,
-    data: path.join(BILILOADER_PROFILE, "data"),
-    plugins: path.join(BILILOADER_PROFILE, "plugins"),
-    builtinPlugins: path.join(BILILOADER_ROOT, "plugins"),
-    config: path.join(BILILOADER_PROFILE, "config.json"),
-  },
-  versions: {
-    bili_loader: pkg.version,
-    node: process.versions.node,
-    chrome: process.versions.chrome,
-    electron: process.versions.electron,
-  },
-  package: {
-    get bilibili() { return require(path.join(clientRoot, "package.json")); },
-    bili_loader: pkg,
-  },
-  api: {
-    readConfig,
-    writeConfig,
-    patchConfig,
-    openExternal: (url) => electron.shell.openExternal(validateExternalUrl(url)),
-    openProfileFolder: async () => {
-      ensureDirectories([BiliLoader.path.profile]);
-      const errMsg = await electron.shell.openPath(BiliLoader.path.profile);
-      if (errMsg) throw new Error(`打开配置目录失败: ${errMsg}`);
-      return true;
-    },
-    relaunch: () => { electron.app.relaunch(); electron.app.quit(); },
-    checkBiliLoaderUpdate,
-    updateBiliLoader: (zipUrl) => updateBiliLoader(zipUrl, emitUpdateProgress),
-    listPlugins,
-    setPluginEnabled,
-    installPluginFromRemote,
-    installPluginFromLocal,
-    uninstallPlugin,
-    checkPluginUpdate,
-    fetchPluginRegistry,
-    openPluginFolder,
-    setCache,
-    getCache,
-  },
-  plugins: Object.create(null),
-  pluginOrder: [],
-  pluginErrors: Object.create(null),
-  pendingErrors: Object.create(null),
-};
 
 // 初始化
 ensureDirectories([
@@ -157,69 +34,95 @@ ensureDirectories([
   BiliLoader.path.plugins,
 ]);
 
-globalThis.BiliLoader = BiliLoader;
+const { ipcMain } = electron;
 
-// 插件和框架管理操作仅供客户端主界面使用。
-const managementMethods = new Set([
-  "openProfileFolder", "checkBiliLoaderUpdate", "updateBiliLoader",
-  "listPlugins", "setPluginEnabled", "installPluginFromRemote",
-  "installPluginFromLocal", "uninstallPlugin", "checkPluginUpdate",
-  "fetchPluginRegistry", "openPluginFolder",
-]);
-
-function isClientIndex(event) {
-  return new URL(event.senderFrame.url).pathname.endsWith("/index.html");
-}
-
-// IPC 注册
-const { ipcMain } = require("electron");
-
-ipcMain.on("BiliLoader.BiliLoader.BiliLoader", (event) => {
+ipcMain.on("BiliLoader.bootstrap", event => {
   if (!isTrustedMainFrame(event)) {
     event.returnValue = null;
     return;
   }
-  const { api, ...safeObj } = BiliLoader;
-  event.returnValue = { ...safeObj, hiddenMethods: isClientIndex(event) ? [] : [...managementMethods] };
+  const plugins = BiliLoader.pluginOrder.map(id => {
+    const { manifest, path } = BiliLoader.plugins[id];
+    return {
+      id, manifest, preload: path.injects.preload, renderer: path.injects.renderer,
+      error: BiliLoader.pluginErrors[id],
+    };
+  });
+  event.returnValue = { plugins, versions: isClientIndex(event.senderFrame.url) ? BiliLoader.versions : null };
 });
 
-ipcMain.on("BiliLoader.readPluginConfig", (event, pluginId) => {
-  if (!isTrustedMainFrame(event) || typeof pluginId !== "string" || !Object.hasOwn(BiliLoader.plugins, pluginId)) {
-    event.returnValue = {};
-    return;
+function assertPlugin(event, id, ...entries) {
+  assertTrustedMainFrame(event);
+  if (typeof id !== "string" || !Object.hasOwn(BiliLoader.plugins, id) || BiliLoader.pluginErrors[id]
+    || !entries.some(entry => BiliLoader.plugins[id].path.injects[entry])) {
+    throw new Error("插件未激活或缺少入口");
   }
-  event.returnValue = readConfig(pluginId);
+}
+
+ipcMain.on("BiliLoader.preloadConfig", (event, id) => {
+  try {
+    assertPlugin(event, id, "preload");
+    event.returnValue = { config: readConfig(id, true) };
+  } catch (error) {
+    event.returnValue = { error: error.message };
+  }
 });
 
-// API 方法白名单
-const API_WHITELIST = new Set([
-  "readConfig", "writeConfig", "patchConfig", "openExternal", "relaunch", "setCache", "getCache",
-  ...managementMethods,
-]);
+ipcMain.handle("BiliLoader.rendererConfig", (event, id) => {
+  assertPlugin(event, id, "renderer");
+  return readConfig(id, true);
+});
 
-ipcMain.handle("BiliLoader.BiliLoader.api", async (event, method, args) => {
-  assertTrustedMainFrame(event, method);
-  if (!API_WHITELIST.has(method) || (managementMethods.has(method) && !isClientIndex(event))) {
-    throw new Error(`不允许的 API 方法: ${method}`);
+ipcMain.handle("BiliLoader.patchPluginConfig", (event, id, changes) => {
+  assertPlugin(event, id, "renderer", "preload");
+  return patchConfig(id, changes);
+});
+
+const management = {
+  readConfig: () => readConfig("", true),
+  patchConfig: changes => patchConfig("", changes),
+  openExternal: url => electron.shell.openExternal(validateExternalUrl(url)),
+  async openProfileFolder() {
+    ensureDirectories([BiliLoader.path.profile]);
+    const error = await electron.shell.openPath(BiliLoader.path.profile);
+    if (error) throw new Error("打开配置目录失败：" + error);
+  },
+  relaunch() {
+    electron.app.relaunch();
+    electron.app.quit();
+  },
+  checkBiliLoaderUpdate,
+  listPlugins,
+  setPluginEnabled,
+  uninstallPlugin,
+  checkPluginUpdate,
+  fetchPluginRegistry,
+  openPluginFolder,
+};
+
+ipcMain.handle("BiliLoader.manage", async (event, method, args, progressId) => {
+  assertTrustedMainFrame(event);
+  const frame = event.senderFrame;
+  if (!isClientIndex(frame.url) || typeof method !== "string" || !Array.isArray(args)) {
+    throw new Error("无效的管理请求");
   }
-  const callArgs = args === undefined ? [] : args;
-  if (!Array.isArray(callArgs)) {
-    throw new Error("无效的 API 参数列表");
-  }
-  if (method === "writeConfig" || method === "patchConfig") {
-    const targetId = callArgs[0];
-    const isFrameworkConfig = targetId === "" || targetId === null || targetId === undefined;
-    const isRegisteredPlugin = typeof targetId === "string" && Object.hasOwn(BiliLoader.plugins, targetId);
-    if (isFrameworkConfig && !isClientIndex(event)) throw new Error("仅客户端主界面可修改框架配置");
-    if (!isFrameworkConfig && !isRegisteredPlugin) {
-      throw new Error("不允许写入未注册插件的配置");
+  function progress(value) {
+    if (!event.sender.isDestroyed() && event.sender.mainFrame === frame && isClientIndex(frame.url)) {
+      frame.send("BiliLoader.progress", progressId, value);
     }
   }
   try {
-    if (method === "readConfig") return readConfig(callArgs[0], true);
-    return await BiliLoader.api[method](...callArgs);
+    switch (method) {
+      case "installPluginFromLocal": return await installPluginFromLocal(progress);
+      case "installPluginFromRemote": return await installPluginFromRemote(args[0], progress);
+      case "updatePlugin": return await updatePlugin(args[0], args[1], progress);
+      case "updateBiliLoader": return await updateBiliLoader(args[0], progress);
+      default:
+        if (!Object.hasOwn(management, method)) throw new Error("未知的管理方法：" + method);
+        return await management[method](...args);
+    }
   } catch (error) {
-    log.error(`[BiliLoader] API 执行失败: ${method}`, error);
-    throw new Error(error.message || String(error));
+    log.error(`[BiliLoader] 管理操作失败: ${method}`, error);
+    throw error;
   }
 });

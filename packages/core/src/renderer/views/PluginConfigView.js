@@ -1,5 +1,5 @@
 import {
-  BaseComponent, Checkbox, Margin, Tabs, Title
+  BaseComponent, Checkbox, ConfirmDialog, Margin, Tabs, Title
 } from "../components/index.js";
 import { ConfigManager } from "../utils/config.js";
 import { createAboutSection } from "./AboutSection.js";
@@ -64,7 +64,8 @@ const SettingsCatalogPanel = {
 };
 
 export class PluginConfigView {
-  constructor(config, signal) {
+  constructor(config, signal, relaunch) {
+    this.relaunch = relaunch;
     this.signal = signal;
     this.config = config;
     this.settings_wrapper = null;
@@ -81,8 +82,8 @@ export class PluginConfigView {
     this._aboutSection = null;
   }
 
-  static async createInstance(signal) {
-    const config = new ConfigManager("");
+  static async createInstance(signal, management, onPluginsStopped) {
+    const config = new ConfigManager(management.config);
     await config.load();
     if (signal.aborted) {
       config.dispose();
@@ -113,7 +114,7 @@ export class PluginConfigView {
 
     const header = page.querySelector(".header_slot > div");
     const original = page.querySelector(".settings_content--wrapper");
-    const view = new PluginConfigView(config, signal);
+    const view = new PluginConfigView(config, signal, management.relaunch);
     config.onChange(() => {
       view._pluginsView?.syncConfig();
       view._pluginsView?.refreshPlugins();
@@ -125,10 +126,10 @@ export class PluginConfigView {
     view.renderTabs(header, original);
     view.renderSettingsWrapper();
     view._renderPluginSettings();
-    view._pluginsView = mountPluginsView(view.plugins_wrapper, { config });
-    const unsubscribe = BiliLoader.api.onPluginsStopped(() => view._pluginsView.refreshPlugins());
+    view._pluginsView = mountPluginsView(view.plugins_wrapper, { config, management });
+    const unsubscribe = onPluginsStopped(() => view._pluginsView.refreshPlugins());
     signal.addEventListener("abort", unsubscribe, { once: true });
-    view._aboutSection = createAboutSection(view);
+    view._aboutSection = createAboutSection(view, management);
     return view;
   }
 
@@ -299,19 +300,34 @@ export class PluginConfigView {
 
   forPlugin(signal) {
     // 共用设置面板和目录，控件订阅和分组随各自插件释放。
-    return Object.create(this, { signal: { value: signal } });
+    return {
+      bind: (config, key, Control, props) => this.bind(config, key, Control, props, signal),
+      createSettingsItem: item => this.createSettingsItem(item, signal),
+    };
   }
 
-  bind(config, key, Control, { restart, ...props } = {}) {
+  bind(config, key, Control, { restart, ...props } = {}, signal = this.signal) {
     const control = new Control({
       ...props,
       defaultValue: config.get(key),
-      onChange: value => config.set(key, value, { restart }),
+      onChange: async value => {
+        const saved = await config.set(key, value);
+        if (saved && restart && !signal.aborted) {
+          await new ConfirmDialog({
+            title: "需要重启",
+            content: "设置已更改，需要重启客户端才能生效。",
+            confirmText: "立即重启",
+            cancelText: "稍后",
+            onConfirm: () => this.relaunch(),
+          }).show();
+        }
+        return saved;
+      },
     });
     const unsubscribe = config.onChange((changed, value) => {
       if (changed === key) control.setValue(value);
     });
-    this.signal.addEventListener("abort", unsubscribe, { once: true });
+    signal.addEventListener("abort", unsubscribe, { once: true });
     return control;
   }
 
@@ -348,13 +364,13 @@ export class PluginConfigView {
     original.after(settingsWrapper, pluginsWrapper);
   }
 
-  createSettingsItem({ id, name, className, children, order = 0 }) {
-    if (this.signal.aborted) return;
+  createSettingsItem({ id, name, className, children, order = 0 }, signal = this.signal) {
+    if (signal.aborted) return;
     const item = { id: id || className || name, name, className, children, order };
     const index = this.settings_items.findIndex(other => other.order > order);
     if (index < 0) this.settings_items.push(item);
     else this.settings_items.splice(index, 0, item);
-    this.signal.addEventListener("abort", () => {
+    signal.addEventListener("abort", () => {
       const current = this.settings_items.indexOf(item);
       if (current >= 0) this.settings_items.splice(current, 1);
       requestAnimationFrame(this._syncCatalogActive);

@@ -1,3 +1,4 @@
+const BiliLoader = require("../init/runtime.js");
 const fs = require("fs");
 const path = require("path");
 const { createHash } = require("crypto");
@@ -31,8 +32,9 @@ function pendingUpdate(root, marker, last) {
   const semver = require(path.join(root, "node_modules", "semver"));
   if (!semver.valid(pending)) return;
   const previous = previousVersion(dir, pending, last);
+  const installed = require(path.join(app.getAppPath(), "package.json")).version;
   if (!semver.valid(previous) || semver.gte(previous, pending)
-    || semver.lt(previous, BiliLoader.package.bilibili.version)) return;
+    || semver.lt(previous, installed)) return;
 
   const clientFs = require(path.join(root, "node_modules", "fs-extra"));
   return { previous, pending, clientFs, staged: path.join(dir, archiveName(pending)) };

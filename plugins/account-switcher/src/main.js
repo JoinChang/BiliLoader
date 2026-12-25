@@ -1,5 +1,5 @@
 // 运行在 Electron 主进程下的插件入口
-const { session } = require("electron");
+const { app, session } = require("electron");
 
 function getAccounts() {
   const accounts = biliApp.storeService.getSavedAccounts() || [];
@@ -65,6 +65,8 @@ async function switchAccount(mid) {
       biliApp.storeService.setUserInfo(newInfo);
     }
 
+    app.relaunch();
+    app.quit();
     return { success: true, uname: target.uname };
   } catch (e) {
     console.error("[account-switcher] 切换账号失败:", e);
@@ -118,7 +120,6 @@ async function addAccount() {
         minilogin.clearStorageData({ storages: ['cookies'] });
 
         // 重启以刷新 UI
-        const { app } = require('electron');
         app.relaunch();
         app.quit();
       }

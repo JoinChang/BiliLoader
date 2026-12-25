@@ -81,15 +81,21 @@ example-plugin/
 }
 ```
 
+- `version` 用于检查更新，采用 `1.2.3` 或 `1.2.3-beta.1` 这样的版本号。GitHub 标签可带 `v` 前缀，包内版本应与发布版本一致，包括 `+` 后的构建标识。
 - `dependencies` 是必需插件的 ID 数组。依赖缺失、已禁用或循环依赖时，插件管理会显示原因。
 - `injects` 支持 `main`、`preload`、`renderer` 三个入口，以及脚本数组 `documentStart` 和 `pageScripts`。前者在客户端主界面尽早运行，后者默认还会注入哔哩哔哩网页帧。只需要客户端主帧时，在清单顶层设置 `"frames": "main"`。
 - 主进程入口具有 Node.js 权限，请只安装可信插件。运行中的插件更新和卸载在下次启动生效。通过 GitHub 指定标签或分支安装时固定该引用。
 
+插件通过 `ctx` 访问自己的配置和 IPC。Main、Preload 和 Renderer 使用 `ctx.config.get(key)` 读取配置，用 `set(key, value)` 或 `patch(changes)` 保存修改。默认值由清单的 `defaults` 文件提供。Preload 和 Renderer 用 `ctx.ipc.invoke(name, ...args)` 调用本插件在 Main 注册的方法。
+
 | 环境 | 可用接口 |
 | --- | --- |
 | Main | 在 `onActivate(ctx)` 中一次性注册 `ctx.ipc.handle(name, handler)` 和 `ctx.webRequest.addRule({ patterns, enabled, handler })`。客户端服务就绪时触发 `onBiliAppReady(app, ctx)`，创建窗口时触发 `onBrowserWindowCreated(window, ctx)`，退出时调用 `onDeactivate(ctx)`。主进程钩子同步调用，异步工作不会阻塞窗口创建。 |
-| Preload | 通过 `ctx.ipc.invoke(name, ...args)` 调用本插件注册的方法。Main 和 Preload 都可用 `ctx.config.get(key)` 读取配置，用 `ctx.config.onChange(config => …)` 接收完整配置。 |
-| Renderer | 在 `onReady(ctx)`、`onPageLoaded(url, ctx)`、`onPageUnloaded(url, ctx)` 和 `onSettingsPageLoaded(view, ctx)` 中使用 `ctx.config` 和 `ctx.assets`。用 `ctx.config.set(key, value)` 或 `ctx.config.patch(changes)` 保存修改，`ctx.config.onChange((key, value) => …)` 接收字段变化。 |
+| Preload | 每个插件在独立的 JavaScript 上下文中运行，通过 `ctx` 访问框架能力。`ctx.insertCSS(css)` 返回移除样式的函数，插件停止时自动清理。用 `ctx.signal` 和 `ctx.onDispose(fn)` 管理其他资源。 |
+| Renderer | 在 `onReady(ctx)`、`onPageLoaded(url, ctx)`、`onPageUnloaded(url, ctx)` 和 `onSettingsPageLoaded(view, ctx)` 中使用 `ctx.config`、`ctx.ipc` 和 `ctx.assets`。设置页提供 `view.bind` 和 `view.createSettingsItem`。 |
+| documentStart / pageScripts | 通过 `ctx.config.get(key)` 和 `ctx.config.onChange(listener)` 只读访问本插件配置。 |
+
+Renderer 的 `ctx.config.onChange((key, value) => …)` 逐字段通知变化，其他环境的 `ctx.config.onChange(config => …)` 接收完整配置。页面脚本与客户端网页共享执行环境，适合处理可公开的配置。
 
 渲染端的 `ctx.signal` 和 `ctx.onDispose(fn)` 跟随当前钩子的作用域。位置变化时释放页面资源，窗口离开时释放 `onReady` 注册的资源。设置控件可以直接绑定配置，保存失败时恢复原值。
 

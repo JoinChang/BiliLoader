@@ -1,3 +1,5 @@
+const BiliLoader = require("../init/runtime.js");
+const { readConfig, patchConfig } = require("../init/config.js");
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
@@ -18,7 +20,7 @@ const {
 } = require("./manifest.js");
 const { isPathWithin, isSafeExternalUrl } = require("../init/security.js");
 const { extractZipSafely, validateDirectoryTree } = require("../init/zip.js");
-const { compareVersions } = require("../init/updater.js");
+const { compareVersions, parseVersion, createProgressReporter } = require("../init/updater.js");
 
 const MAX_REDIRECTS = 5;
 const REQUEST_TIMEOUT_MS = 30000;
@@ -316,6 +318,17 @@ function canUseElectronNet() {
   return Boolean(electron?.net && typeof electron.net.request === "function" && electron.app?.isReady?.());
 }
 
+function createDownloadReporter(headers, emit) {
+  const length = Number(headers["content-length"]);
+  const totalBytes = Number.isSafeInteger(length) && length > 0 ? length : 0;
+  let firstChunk = true;
+  return (receivedBytes, complete = false) => {
+    const percent = totalBytes ? Math.min(99, Math.floor(receivedBytes * 100 / totalBytes)) : null;
+    emit({ phase: "downloading", receivedBytes, totalBytes, percent: complete ? 100 : percent }, firstChunk || complete);
+    firstChunk = false;
+  };
+}
+
 async function requestViaElectronNet(url, options, redirects = 0) {
   if (redirects > MAX_REDIRECTS) throw new Error("重定向次数过多");
   const { headers = {}, destFile = null, maxBytes = MAX_JSON_BYTES } = options;
@@ -374,6 +387,7 @@ async function requestViaElectronNet(url, options, redirects = 0) {
       }
 
       if (destFile) {
+        const report = createDownloadReporter(resHeaders, options.emit);
         fileStream = fs.createWriteStream(destFile);
         fileStream.on("error", (err) => {
           req.abort();
@@ -387,9 +401,14 @@ async function requestViaElectronNet(url, options, redirects = 0) {
             return;
           }
           fileStream.write(chunk);
+          report(receivedBytes);
         });
         res.on("end", () => {
-          fileStream.end(() => finish(null, { statusCode, headers: resHeaders, filePath: destFile }));
+          fileStream.end(() => {
+            if (settled) return;
+            report(receivedBytes, true);
+            finish(null, { statusCode, headers: resHeaders, filePath: destFile });
+          });
         });
         res.on("error", (err) => finish(err));
       } else {
@@ -415,7 +434,8 @@ async function requestViaElectronNet(url, options, redirects = 0) {
   });
 }
 
-async function requestViaNode(url, { headers = {}, destFile = null, maxBytes = MAX_JSON_BYTES } = {}, redirects = 0) {
+async function requestViaNode(url, options, redirects = 0) {
+  const { headers = {}, destFile = null, maxBytes = MAX_JSON_BYTES } = options;
   if (redirects > MAX_REDIRECTS) {
     throw new Error("重定向次数过多");
   }
@@ -457,7 +477,7 @@ async function requestViaNode(url, { headers = {}, destFile = null, maxBytes = M
         res.resume();
         try {
           const nextUrl = new URL(res.headers.location, resolved.parsed).toString();
-          finish(null, requestViaNode(nextUrl, { headers, destFile, maxBytes }, redirects + 1));
+          finish(null, requestViaNode(nextUrl, options, redirects + 1));
         } catch (error) {
           finish(error);
         }
@@ -475,6 +495,7 @@ async function requestViaNode(url, { headers = {}, destFile = null, maxBytes = M
       }
 
       if (destFile) {
+        const report = createDownloadReporter(res.headers, options.emit);
         fileStream = fs.createWriteStream(destFile);
         fileStream.on("error", (err) => {
           req.destroy();
@@ -488,9 +509,14 @@ async function requestViaNode(url, { headers = {}, destFile = null, maxBytes = M
             return;
           }
           fileStream.write(chunk);
+          report(receivedBytes);
         });
         res.on("end", () => {
-          fileStream.end(() => finish(null, { statusCode, headers: res.headers, filePath: destFile }));
+          fileStream.end(() => {
+            if (settled) return;
+            report(receivedBytes, true);
+            finish(null, { statusCode, headers: res.headers, filePath: destFile });
+          });
         });
         res.on("error", (err) => finish(err));
       } else {
@@ -541,12 +567,12 @@ async function fetchJson(url, headers = {}) {
   };
 }
 
-async function downloadFile(url, destFile) {
-  const res = await sendRequest(url, { destFile, maxBytes: MAX_ZIP_BYTES });
+async function downloadFile(url, destFile, emit) {
+  emit({ phase: "downloading", receivedBytes: 0, totalBytes: 0, percent: null });
+  const res = await sendRequest(url, { destFile, maxBytes: MAX_ZIP_BYTES, emit });
   if (res.statusCode < 200 || res.statusCode >= 300) {
     throw new Error(`下载失败（HTTP ${res.statusCode}）`);
   }
-  return destFile;
 }
 
 function pickReleaseZipAsset(assets) {
@@ -783,10 +809,11 @@ function applyPendingChanges() {
 }
 
 function isSamePluginSource(existingSource, nextSource) {
-  if (!existingSource || !nextSource) return false;
+  if (!existingSource || !nextSource || existingSource.type !== nextSource.type) return false;
   if (existingSource.type === "github" && nextSource.type === "github") {
     return String(existingSource.owner || "").toLowerCase() === String(nextSource.owner || "").toLowerCase()
-      && String(existingSource.repo || "").toLowerCase() === String(nextSource.repo || "").toLowerCase();
+      && String(existingSource.repo || "").toLowerCase() === String(nextSource.repo || "").toLowerCase()
+      && (existingSource.pinnedRef || null) === (nextSource.pinnedRef || null);
   }
   if (existingSource.type === "registry" && nextSource.type === "registry") {
     return existingSource.registryUrl === nextSource.registryUrl;
@@ -809,10 +836,45 @@ function getOverwriteMessage(existing, manifest, sourceMeta) {
   return null;
 }
 
-async function installPluginZipFile(zipPath, sourceMeta, options = {}) {
-  const expectedId = typeof options.expectedId === "string" && options.expectedId.trim()
-    ? options.expectedId.trim()
-    : null;
+const installing = new Set();
+
+function assertIdle(id) {
+  if (installing.has(id)) throw new Error("插件正在安装或更新，请稍后重试：" + id);
+}
+
+async function runInstall(expectedId, onProgress, operation) {
+  if (expectedId != null && !isValidPluginId(expectedId)) throw new Error("无效的插件 ID");
+  const emit = createProgressReporter(onProgress);
+  const initial = scanAllPlugins();
+  let lockedId;
+  // 手动导入的 ZIP 需要读取清单才能确定 ID。等待下载期间发生的变更也要检查。
+  function lock(id) {
+    if (lockedId === id) return;
+    assertIdle(id);
+    installing.add(id);
+    lockedId = id;
+  }
+  if (expectedId) lock(expectedId);
+  try {
+    return await operation({ expectedId, initial, lock, emit });
+  } finally {
+    if (lockedId) installing.delete(lockedId);
+  }
+}
+
+function executionContexts(manifest) {
+  const paths = manifest.injects || {};
+  const contexts = ["main", "preload", "renderer"].filter(key => paths[key]);
+  if (paths.documentStart?.length) contexts.push("documentStart");
+  if (paths.pageScripts?.length) {
+    contexts.push("pageScripts");
+    if (manifest.frames !== "main") contexts.push("哔哩哔哩网页帧");
+  }
+  return contexts;
+}
+
+async function installPluginZipFile(zipPath, sourceMeta, task, expectedVersion) {
+  const { expectedId, initial, lock, emit } = task;
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bililoader-plugin-"));
   try {
     let actualZipPath = zipPath;
@@ -822,27 +884,33 @@ async function installPluginZipFile(zipPath, sourceMeta, options = {}) {
     }
     const extractDir = path.join(tempRoot, "extracted");
     fs.mkdirSync(extractDir, { recursive: true });
+    emit({ phase: "extracting" });
     extractZip(actualZipPath, extractDir);
+    emit({ phase: "verifying" });
     validateExtractedTree(extractDir);
     const pluginDir = locatePluginRoot(extractDir);
     const manifest = validatePluginManifest(pluginDir);
     if (expectedId && manifest.id !== expectedId) {
       throw new Error(`插件包内声明的 ID（${manifest.id}）与预期 ID（${expectedId}）不一致，已拒绝安装`);
     }
-    if (options.expectedVersion && (!manifest.version || compareVersions(manifest.version, options.expectedVersion) !== 0)) {
+    if (expectedVersion && parseVersion(manifest.version).exact !== expectedVersion) {
       throw new Error("下载的插件版本与检查结果不一致，请重新检查更新");
     }
-    const existing = scanAllPlugins()[manifest.id];
-    if (options.currentVersion && (!existing || (existing.manifest.version || "0.0.0") !== options.currentVersion)) {
-      throw new Error("本地插件已变更，请重新检查更新");
+    lock(manifest.id);
+    const existing = initial[manifest.id];
+    if (!isDeepStrictEqual(existing, scanAllPlugins()[manifest.id])) {
+      throw new Error("本地插件已变更，请重新安装");
     }
     const overwrite = getOverwriteMessage(existing, manifest, sourceMeta);
     const remote = sourceMeta.type !== "local";
-    const contexts = Object.keys(manifest.injects || {}).filter(key =>
-      ["main", "preload", "renderer", "documentStart", "pageScripts"].includes(key)
-    );
-    const message = overwrite || (remote && !existing ? "确认安装远端插件？" : null);
+    const contexts = executionContexts(manifest);
+    const previous = existing ? executionContexts(existing.manifest) : [];
+    const added = existing ? contexts.filter(key => !previous.includes(key)) : [];
+    let message = overwrite;
+    if (!message && added.length) message = "插件更新将扩大运行范围，确认继续吗？";
+    if (!message && remote && !existing) message = "确认安装远端插件？";
     if (message) {
+      emit({ phase: "confirming" });
       const focused = electron.BrowserWindow?.getFocusedWindow?.() || undefined;
       const choice = await electron.dialog.showMessageBox(focused, {
         type: "warning",
@@ -850,6 +918,7 @@ async function installPluginZipFile(zipPath, sourceMeta, options = {}) {
         message,
         detail: [
           `${manifest.name}（${manifest.id}） ${manifest.version || ""}`,
+          added.length && "新增运行范围：" + added.join("、"),
           contexts.length && "运行入口：" + contexts.join("、"),
           contexts.includes("main") && "此插件可在客户端主进程中运行 Node.js 代码。",
           remote && "来源：" + new URL(sourceMeta.downloadUrl).hostname,
@@ -864,6 +933,7 @@ async function installPluginZipFile(zipPath, sourceMeta, options = {}) {
         throw new Error("确认期间已有插件发生变化，请重新安装");
       }
     }
+    emit({ phase: "installing" });
     return installFromExtractedDir(pluginDir, manifest, sourceMeta);
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
@@ -871,10 +941,10 @@ async function installPluginZipFile(zipPath, sourceMeta, options = {}) {
 }
 
 function updateDisabledPlugins(updater) {
-  const globalConfig = BiliLoader.api.readConfig();
+  const globalConfig = readConfig();
   const current = Array.isArray(globalConfig.disabledPlugins) ? globalConfig.disabledPlugins : [];
   const nextDisabled = updater(new Set(current));
-  BiliLoader.api.patchConfig("", { disabledPlugins: Array.from(nextDisabled) });
+  patchConfig("", { disabledPlugins: Array.from(nextDisabled) });
 }
 
 function getUpdatableSourceInfo(plugin) {
@@ -917,7 +987,7 @@ function getUpdatableSourceInfo(plugin) {
 }
 
 function listPlugins() {
-  const globalConfig = BiliLoader.api.readConfig();
+  const globalConfig = readConfig();
   const globalEnabled = Boolean(globalConfig?.enabled);
   const disabledSet = new Set(Array.isArray(globalConfig?.disabledPlugins) ? globalConfig.disabledPlugins : []);
   const scanned = scanAllPlugins();
@@ -1034,47 +1104,45 @@ function setPluginEnabled(pluginId, enabled) {
   return listPlugins();
 }
 
-async function installPluginFromRemote(input, options = {}) {
-  const parsed = parsePluginSource(input);
-  const expectedId = options?.expectedId
-    || (input && typeof input === "object" ? (input.expectedId || input.id || null) : null);
-  let downloadUrl;
-  let sourceMeta;
+function githubSource(parsed, resolved) {
+  return {
+    type: "github",
+    owner: parsed.owner,
+    repo: parsed.repo,
+    pinnedRef: parsed.ref || null,
+    resolvedRef: resolved.resolvedRef,
+    repoUrl: resolved.repoUrl,
+    releaseUrl: resolved.releaseUrl,
+    downloadUrl: resolved.downloadUrl,
+  };
+}
 
+async function resolveInstallSource(parsed, expectedVersion) {
+  let source;
+  let version = expectedVersion;
   if (parsed.type === "github") {
-    const target = options?.expectedVersion && !parsed.ref
-      ? { ...parsed, ref: options.expectedVersion, isTag: true }
+    const target = expectedVersion && !parsed.ref
+      ? { ...parsed, ref: expectedVersion, isTag: true }
       : parsed;
     const resolved = await resolveGithubDownload(target);
-    downloadUrl = resolved.downloadUrl;
-    sourceMeta = {
-      type: "github",
-      owner: parsed.owner,
-      repo: parsed.repo,
-      pinnedRef: parsed.ref || null,
-      resolvedRef: resolved.resolvedRef,
-      repoUrl: resolved.repoUrl,
-      releaseUrl: resolved.releaseUrl,
-      downloadUrl,
-    };
+    source = githubSource(parsed, resolved);
+    if (!parsed.ref && !version) version = resolved.version;
   } else {
-    downloadUrl = parsed.url;
-    sourceMeta = { type: "zip", downloadUrl, github: parsed.github || null };
+    source = { type: "zip", downloadUrl: parsed.url, github: parsed.github || null };
   }
-
   if (parsed.registryUrl) {
-    sourceMeta = { type: "registry", registryUrl: parsed.registryUrl, downloadUrl, github: parsed.github || null };
+    source = { type: "registry", registryUrl: parsed.registryUrl, downloadUrl: source.downloadUrl };
   }
+  return { source, version };
+}
+
+async function downloadAndInstall({ source: sourceMeta, version }, task) {
+  const expectedVersion = version ? parseVersion(version).exact : null;
   const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "bililoader-download-"));
   try {
     const zipPath = path.join(tempDir, "plugin.zip");
-    log.info(`[BiliLoader] 下载插件: ${downloadUrl}`);
-    await downloadFile(downloadUrl, zipPath);
-    const result = await installPluginZipFile(zipPath, sourceMeta, {
-      expectedId,
-      expectedVersion: options?.expectedVersion,
-      currentVersion: options?.currentVersion,
-    });
+    await downloadFile(sourceMeta.downloadUrl, zipPath, task.emit);
+    const result = await installPluginZipFile(zipPath, sourceMeta, task, expectedVersion);
     if (!result.canceled) {
       log.info(`[BiliLoader] 插件安装完成: ${result.id}@${result.version}`);
     }
@@ -1084,7 +1152,52 @@ async function installPluginFromRemote(input, options = {}) {
   }
 }
 
-async function installPluginFromLocal() {
+// 更新只接受插件 ID 和用户看到的版本，下载地址由主进程按已安装来源重新解析。
+async function updatePlugin(id, { currentVersion, expectedVersion }, onProgress) {
+  if (!isValidPluginId(id)) throw new Error("无效的插件 ID");
+  return runInstall(id, onProgress, async task => {
+    const plugin = task.initial[id];
+    if (plugin?.source !== "user" || (plugin.manifest.version || "0.0.0") !== currentVersion) {
+      throw new Error("本地插件已变更，请重新检查更新");
+    }
+    task.emit({ phase: "resolving" });
+    const info = await checkSinglePluginUpdate(plugin, new Map());
+    if (info.error) throw new Error(info.error);
+    if (!info.hasUpdate || info.latestVersion !== expectedVersion) {
+      throw new Error("更新目标已变更，请重新检查更新");
+    }
+    const target = info.registryUrl
+      ? await resolveInstallSource(parsePluginSource(info.source), info.latestVersion)
+      : { source: info.sourceMeta, version: info.latestVersion };
+    return downloadAndInstall(target, task);
+  });
+}
+
+async function installPluginFromRemote(input, onProgress) {
+  const fromRegistry = typeof input !== "string";
+  if (fromRegistry && !input?.registryUrl) throw new Error("缺少插件源地址");
+  return runInstall(fromRegistry ? input.id : null, onProgress, async task => {
+    task.emit({ phase: "resolving" });
+    let target = input;
+    if (fromRegistry) {
+      const registry = await fetchPluginRegistry(input.registryUrl);
+      const item = registry.plugins.find(candidate =>
+        candidate.id === input.id
+        && candidate.downloadUrl === input.downloadUrl
+        && candidate.repository === input.repository
+      );
+      if (!item || item.version !== input.version || item.currentVersion !== input.currentVersion) {
+        throw new Error("插件源或本地版本已变更，请刷新后重试");
+      }
+      if (item.error) throw new Error(item.error);
+      target = item;
+    }
+    const resolved = await resolveInstallSource(parsePluginSource(target), target.version);
+    return downloadAndInstall(resolved, task);
+  });
+}
+
+async function installPluginFromLocal(onProgress) {
   const focused = electron.BrowserWindow?.getFocusedWindow?.() || undefined;
   const picked = await electron.dialog.showOpenDialog(focused, {
     title: "选择插件压缩包",
@@ -1104,7 +1217,7 @@ async function installPluginFromLocal() {
     type: "local",
     fileName: path.basename(targetZip),
   };
-  const result = await installPluginZipFile(targetZip, sourceMeta);
+  const result = await runInstall(null, onProgress, task => installPluginZipFile(targetZip, sourceMeta, task));
   if (result.canceled) return result;
   log.info(`[BiliLoader] 本地插件安装完成: ${result.id}@${result.version}`);
   return { canceled: false, ...result };
@@ -1114,6 +1227,7 @@ function uninstallPlugin(pluginId, { removeData = false } = {}) {
   if (!isValidPluginId(pluginId)) {
     throw new Error(`无效的插件 ID: ${pluginId}`);
   }
+  assertIdle(pluginId);
   if (scanAllPlugins()[pluginId]?.source !== "user") {
     throw new Error("该插件不是用户安装的插件，无法卸载");
   }
@@ -1172,11 +1286,16 @@ function normalizeRegistryPlugin(raw, registryUrl) {
   const id = typeof raw.id === "string" && isValidPluginId(raw.id.trim()) ? raw.id.trim() : null;
   const name = typeof raw.name === "string" && raw.name.trim() ? raw.name.trim() : id;
   if (!name) return null;
+  const version = typeof raw.version === "string" ? raw.version.trim() : "";
+  let error = null;
+  if (raw.id != null && !id) error = "插件 ID 无效";
+  else if (raw.version != null && !version) error = "插件版本无效";
 
   return {
     id,
     name,
-    version: typeof raw.version === "string" ? raw.version.trim() : "",
+    error,
+    version,
     description: typeof raw.description === "string" ? raw.description.trim() : "",
     author: normalizeAuthor(raw.author),
     homepage: typeof raw.homepage === "string" && isSafeExternalUrl(raw.homepage)
@@ -1211,10 +1330,26 @@ async function fetchPluginRegistry(registryUrl) {
   const plugins = rawList
     .map((entry) => normalizeRegistryPlugin(entry, parsed.toString()))
     .filter(Boolean);
+  const byId = new Map();
   for (const item of plugins) {
     const current = item.id ? installed[item.id] : null;
     item.currentVersion = current ? current.manifest.version || "0.0.0" : null;
-    item.hasUpdate = Boolean(item.currentVersion && item.version && compareVersions(item.currentVersion, item.version) > 0);
+    item.hasUpdate = false;
+    if (item.id) {
+      const duplicate = byId.get(item.id);
+      if (duplicate) {
+        duplicate.error = item.error = "插件源中有重复的插件 ID：" + item.id;
+        duplicate.hasUpdate = false;
+      }
+      byId.set(item.id, item);
+    }
+    if (item.error || !item.version) continue;
+    try {
+      if (item.currentVersion) item.hasUpdate = compareVersions(item.currentVersion, item.version) > 0;
+      else parseVersion(item.version);
+    } catch (error) {
+      item.error = error.message;
+    }
   }
 
   return {
@@ -1255,6 +1390,7 @@ async function checkSinglePluginUpdate(plugin, registryCache) {
       id,
       currentVersion,
       latestVersion: resolved.version,
+      sourceMeta: githubSource(sourceInfo, resolved),
       hasUpdate: compareVersions(currentVersion, resolved.version) > 0,
       downloadUrl: resolved.downloadUrl,
       releaseUrl: resolved.releaseUrl,
@@ -1271,6 +1407,7 @@ async function checkSinglePluginUpdate(plugin, registryCache) {
     if (!matched) {
       return { id, currentVersion, hasUpdate: false, error: "插件源中未找到该插件" };
     }
+    if (matched.error) throw new Error(matched.error);
     const latestVersion = matched.version || null;
     return {
       id,
@@ -1307,6 +1444,7 @@ async function checkPluginUpdate(pluginId = null) {
     const id = targets[idx].manifest.id;
     const outcome = settled[idx];
     if (outcome.status === "fulfilled") {
+      delete outcome.value.sourceMeta;
       results[id] = outcome.value;
     } else {
       results[id] = {
@@ -1350,6 +1488,7 @@ module.exports = {
   listPlugins,
   setPluginEnabled,
   installPluginFromRemote,
+  updatePlugin,
   installPluginFromLocal,
   uninstallPlugin,
   checkPluginUpdate,

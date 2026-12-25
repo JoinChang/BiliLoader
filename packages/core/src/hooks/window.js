@@ -1,18 +1,19 @@
+const BiliLoader = require("../init/runtime.js");
+const { readConfig } = require("../init/config.js");
 const { Module } = require("module");
 const path = require("path");
 const { BrowserWindow: NativeBrowserWindow } = require("electron");
 const { getLogs, clearLogs } = require("../logger.js");
 const { protocolRegister } = require("../protocol_scheme/main.js");
 const { PluginMainLoader } = require("../plugin_loader/main.js");
-const { canInjectWebScripts } = require("../plugin_loader/manifest.js");
 const { observeBiliApp } = require("./biliApp.js");
 
 const loader = new PluginMainLoader();
 loader.initialize();
 observeBiliApp(app => loader.onBiliAppReady(app));
 
-const debug = BiliLoader.api.readConfig().enableMcpServer === true;
-const needsSubframes = BiliLoader.pluginOrder.some(canInjectWebScripts);
+const debug = readConfig().enableMcpServer === true;
+const needsSubframes = BiliLoader.pluginOrder.some(BiliLoader.canInjectWebScripts);
 
 // Electron 22 按 constructor.name 筛选窗口，所有模块也需要共用同一个构造函数。
 function observeNewBrowserWindow(callback) {
@@ -49,7 +50,7 @@ observeNewBrowserWindow(window => {
   // 把日志发给渲染进程
   window.webContents.on("dom-ready", () => {
     for (const args of getLogs()) {
-      window.webContents.send("BiliLoader.BiliLoader.log", ...args);
+      window.webContents.send("BiliLoader.log", ...args);
     }
     clearLogs();
   });

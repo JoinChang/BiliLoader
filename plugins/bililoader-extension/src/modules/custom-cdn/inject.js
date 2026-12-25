@@ -4,7 +4,6 @@
   if (window.__bililoader_customCdn) return;
   window.__bililoader_customCdn = true;
 
-  var PLUGIN_ID = 'bililoader-extension';
   // 视频(UGC) / 番剧影视(PGC) / 课堂(PUGV) / OGV 的 playurl 接口
   var PLAYURL_PATHS = [
     '/x/player/wbi/playurl', '/x/player/playurl',
@@ -15,11 +14,8 @@
   var MEDIA_RE = /(?:bilivideo|acgvideo)\.(?:com|cn)|edge\.mountaintoys\.cn|akamaized\.net/;
   var IGNORE_HOST_RE = /^(?:bvc|data|pbp|api)/;
 
-  function cfg() {
-    return (window.__bililoader_pluginConfig__ && window.__bililoader_pluginConfig__[PLUGIN_ID]) || {};
-  }
-  function targetHost() { return cfg()['custom-cdn-video'] || ''; }
-  function forceReplace() { return !!cfg()['custom-cdn-video-force']; }
+  function targetHost() { return ctx.config.get('custom-cdn-video') || ''; }
+  function forceReplace() { return !!ctx.config.get('custom-cdn-video-force'); }
 
   function replaceHost(url, host) {
     if (typeof url !== 'string' || !MEDIA_RE.test(url)) return url;

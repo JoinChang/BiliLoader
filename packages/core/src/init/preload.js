@@ -1,97 +1,135 @@
-const { ipcRenderer, contextBridge } = require("electron");
+const { ipcRenderer } = require("electron");
 
-function invokeAPI(method, args) {
-  return ipcRenderer.invoke("BiliLoader.BiliLoader.api", method, args);
-}
-
-const configChangedListeners = new Set();
-ipcRenderer.on("BiliLoader.configChanged", (_event, pluginId, config) => {
-  for (const listener of configChangedListeners) {
-    try {
-      listener(pluginId, config);
-    } catch (e) {
-      console.error("[BiliLoader] configChanged 回调执行失败:", e);
-    }
-  }
-});
-
-const updateProgressListeners = new Set();
-ipcRenderer.on("BiliLoader.updateProgress", (_event, progress) => {
-  for (const listener of updateProgressListeners) {
-    try {
-      listener(progress);
-    } catch (e) {
-      console.error("[BiliLoader] updateProgress 回调执行失败:", e);
-    }
-  }
-});
-
-// 在 Preload 中注入 BiliLoader 对象
-const coreSnapshot = ipcRenderer.sendSync("BiliLoader.BiliLoader.BiliLoader");
-if (!coreSnapshot || typeof coreSnapshot !== "object") {
-  module.exports = false;
+const snapshot = ipcRenderer.sendSync("BiliLoader.bootstrap");
+if (!snapshot) {
+  module.exports = null;
   return;
 }
 
-const { hiddenMethods, ...snapshot } = coreSnapshot;
-// 插件在获取窗口快照之后、渲染入口订阅之前也可能异步激活失败。
-const stoppedPlugins = new Set();
-const stoppedListeners = new Set();
-ipcRenderer.on("BiliLoader.pluginsStopped", (_event, ids) => {
-  for (const id of ids) stoppedPlugins.add(id);
-  for (const listener of stoppedListeners) {
-    try { listener(ids); } catch (error) {
-      console.error("[BiliLoader] 插件停止回调执行失败", error);
+// 激活失败可能早于渲染入口订阅。
+const stopped = new Set();
+const stopListeners = new Set();
+const configListeners = new Map();
+
+function notify(listeners, value) {
+  for (const listener of listeners) {
+    try { listener(value); } catch (error) {
+      console.error("[BiliLoader] 事件回调执行失败", error);
     }
   }
-});
+}
 
-Object.defineProperty(globalThis, "BiliLoader", {
-  value: {
-    ...snapshot,
-    api: {
-      readConfig: (...args) => invokeAPI("readConfig", args),
-      patchConfig: (id, changes) => invokeAPI("patchConfig", [id, changes]),
-      writeConfig: (...args) => invokeAPI("writeConfig", args),
-      openExternal: (...args) => invokeAPI("openExternal", args),
-      openProfileFolder: () => invokeAPI("openProfileFolder", []),
-      relaunch: () => invokeAPI("relaunch", []),
-      checkBiliLoaderUpdate: (...args) => invokeAPI("checkBiliLoaderUpdate", args),
-      updateBiliLoader: (...args) => invokeAPI("updateBiliLoader", args),
-      listPlugins: () => invokeAPI("listPlugins", []),
-      setPluginEnabled: (...args) => invokeAPI("setPluginEnabled", args),
-      installPluginFromRemote: (...args) => invokeAPI("installPluginFromRemote", args),
-      installPluginFromLocal: () => invokeAPI("installPluginFromLocal", []),
-      uninstallPlugin: (...args) => invokeAPI("uninstallPlugin", args),
-      checkPluginUpdate: (...args) => invokeAPI("checkPluginUpdate", args),
-      fetchPluginRegistry: (...args) => invokeAPI("fetchPluginRegistry", args),
-      openPluginFolder: (...args) => invokeAPI("openPluginFolder", args),
-      onPluginsStopped(listener) {
-        if (stoppedPlugins.size) listener([...stoppedPlugins]);
-        stoppedListeners.add(listener);
-        return () => stoppedListeners.delete(listener);
-      },
-      onConfigChanged: (listener) => {
-        if (typeof listener !== "function") return () => {};
-        configChangedListeners.add(listener);
-        return () => configChangedListeners.delete(listener);
-      },
-      onUpdateProgress: (listener) => {
-        if (typeof listener !== "function") return () => {};
-        updateProgressListeners.add(listener);
-        return () => updateProgressListeners.delete(listener);
-      },
-      setCache: (key, value) => invokeAPI("setCache", [key, value]),
-      getCache: (key) => invokeAPI("getCache", [key]),
-    },
+ipcRenderer.on("BiliLoader.pluginsStopped", (_event, ids) => {
+  for (const id of ids) {
+    stopped.add(id);
+    configListeners.delete(id);
   }
+  notify(stopListeners, ids);
 });
 
-for (const method of hiddenMethods) delete BiliLoader.api[method];
-contextBridge.exposeInMainWorld("BiliLoader", BiliLoader);
+function onPluginsStopped(listener) {
+  if (stopped.size) listener([...stopped]);
+  stopListeners.add(listener);
+  return () => stopListeners.delete(listener);
+}
 
-// 监听 ipcMain 日志事件
-ipcRenderer.on("BiliLoader.BiliLoader.log", (event, ...args) => {
+ipcRenderer.on("BiliLoader.configChanged", (_event, id, config) => {
+  const listeners = configListeners.get(id);
+  if (listeners) notify(listeners, config);
+});
+
+function subscribe(id, listener) {
+  if (!configListeners.has(id)) configListeners.set(id, new Set());
+  const listeners = configListeners.get(id);
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+    if (!listeners.size) configListeners.delete(id);
+  };
+}
+
+function pluginBindings(id, signal) {
+  function assertActive() {
+    if (signal.aborted || stopped.has(id)) throw new Error("插件已停止：" + id);
+  }
+  return {
+    ipc: {
+      invoke(method, ...args) {
+        assertActive();
+        return ipcRenderer.invoke("BiliLoader.plugin." + id, method, ...args);
+      },
+    },
+    config: {
+      read() {
+        assertActive();
+        return ipcRenderer.invoke("BiliLoader.rendererConfig", id);
+      },
+      patch(changes) {
+        assertActive();
+        return ipcRenderer.invoke("BiliLoader.patchPluginConfig", id, changes);
+      },
+      onChange(listener) {
+        assertActive();
+        const off = subscribe(id, listener);
+        signal.addEventListener("abort", off, { once: true });
+        return () => {
+          signal.removeEventListener("abort", off);
+          off();
+        };
+      },
+    },
+  };
+}
+
+function createManagement(versions) {
+  const callbacks = new Map();
+  let sequence = 0;
+  ipcRenderer.on("BiliLoader.progress", (_event, id, progress) => {
+    try { callbacks.get(id)?.(progress); } catch (error) {
+      console.error("[BiliLoader] 下载进度回调执行失败", error);
+    }
+  });
+  async function invoke(method, args = [], onProgress) {
+    const id = ++sequence;
+    if (onProgress) callbacks.set(id, onProgress);
+    try {
+      return await ipcRenderer.invoke("BiliLoader.manage", method, args, id);
+    } finally {
+      callbacks.delete(id);
+    }
+  }
+  return {
+    versions,
+    config: {
+      read: () => invoke("readConfig"),
+      patch: changes => invoke("patchConfig", [changes]),
+      onChange: listener => subscribe("", listener),
+    },
+    openExternal: url => invoke("openExternal", [url]),
+    openProfileFolder: () => invoke("openProfileFolder"),
+    relaunch: () => invoke("relaunch"),
+    checkBiliLoaderUpdate: options => invoke("checkBiliLoaderUpdate", [options]),
+    updateBiliLoader: (url, progress) => invoke("updateBiliLoader", [url], progress),
+    listPlugins: () => invoke("listPlugins"),
+    setPluginEnabled: (id, enabled) => invoke("setPluginEnabled", [id, enabled]),
+    installPluginFromRemote: (input, progress) => invoke("installPluginFromRemote", [input], progress),
+    installPluginFromLocal: progress => invoke("installPluginFromLocal", [], progress),
+    updatePlugin: (id, options, progress) => invoke("updatePlugin", [id, options], progress),
+    uninstallPlugin: (id, options) => invoke("uninstallPlugin", [id, options]),
+    checkPluginUpdate: () => invoke("checkPluginUpdate"),
+    fetchPluginRegistry: url => invoke("fetchPluginRegistry", [url]),
+    openPluginFolder: id => invoke("openPluginFolder", [id]),
+  };
+}
+
+module.exports = {
+  plugins: snapshot.plugins,
+  pluginBindings,
+  onPluginsStopped,
+  management: snapshot.versions && createManagement(snapshot.versions),
+};
+
+ipcRenderer.on("BiliLoader.log", (_event, ...args) => {
   console.log(
     "%cBili%cLoader%c → %s",
     "color: #00BFFF; font-weight: bold",

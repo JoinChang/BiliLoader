@@ -1,4 +1,4 @@
-# CLAUDE.md
+# AGENTS.md
 
 ## Project Overview
 
@@ -44,23 +44,23 @@ BiliLoader/
 
 1. `scripts/install.js` patches the Bilibili client's `app.asar`, replacing `index.js` with a bootstrap loader
 2. Bootstrap loads `packages/core/src/entry.js`
-3. Entry initializes: logger → config → MCP server (if enabled) → global `BiliLoader` object → plugin manifests → window hooks → original app
+3. Entry initializes the logger, config, internal runtime and IPC, plugin manifests, window hooks, optional MCP server and original app.
 
 ### Plugin System
 
 Plugins live in the data directory (`%APPDATA%\BiliLoader` on Windows, `~/.config/BiliLoader` on Linux/macOS) and define a `manifest.json` with:
 - `main.js` — Electron main process (full Node.js access)
-- `preload.js` — Preload bridge between main and renderer
+- `preload.js` — Runs with the plugin's `ctx` in the preload world
 - `renderer.js` — Browser context (ES module, limited access)
-- `pageScripts` — Scripts injected into page world (before client JS)
+- `documentStart` and `pageScripts` — Early client scripts and page-world scripts with read-only plugin config
 
 Plugin lifecycle hooks:
-- **Main:** `onBrowserWindowCreated(window, ctx)` — called when a new BrowserWindow is created
-- **Renderer:** `onReady(ctx)`, `onPageLoaded(url)`, `onPageUnloaded()`, `onSettingsPageLoaded(view)`
+- **Main:** `onActivate(ctx)`, `onBiliAppReady(app, ctx)`, `onBrowserWindowCreated(window, ctx)`, `onDeactivate(ctx)`
+- **Renderer:** `onReady(ctx)`, `onPageLoaded(url, ctx)`, `onPageUnloaded(url, ctx)`, `onSettingsPageLoaded(view, ctx)`
 
-### Global API
+### Plugin API
 
-`globalThis.BiliLoader` exposes paths, versions, plugin metadata, and IPC-bridged API methods (config read/write, shell operations, relaunch, update).
+Plugins use `ctx.config` and `ctx.ipc` scoped to their ID. Main registers methods with `ctx.ipc.handle`, and preload and renderer call them with `ctx.ipc.invoke`. The client settings UI receives management operations at startup.
 
 ### MCP Server
 
@@ -131,4 +131,4 @@ Default config (`config.json` in data directory):
 - This is an early-stage personal project; APIs may change
 - The project patches Electron's `app.asar` — changes to the Bilibili client version may require re-running setup
 - The renderer uses Bilibili's bundled Vue 3.2.37 runtime (accessed via global `Vue` and `app` objects)
-- IPC channel names follow the pattern `BiliLoader.BiliLoader.*`
+- Plugin IPC channels use `BiliLoader.plugin.<id>`.

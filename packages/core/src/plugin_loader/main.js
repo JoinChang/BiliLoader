@@ -1,8 +1,9 @@
+const BiliLoader = require("../init/runtime.js");
+const { readConfig, patchConfig, onConfigChange } = require("../init/config.js");
 const { app, ipcMain, webContents } = require("electron");
 const log = require("../init/clientLog.js");
 const { assertTrustedMainFrame, isTrustedAppUrl } = require("../init/security.js");
 const webRequest = require("../hooks/webRequest.js");
-const { onConfigChange } = require("../init/config.js");
 
 function createContext(pluginId) {
   const cleanups = new Set();
@@ -12,15 +13,19 @@ function createContext(pluginId) {
   }
   const channel = "BiliLoader.plugin." + pluginId;
   const methods = new Map();
-  const readConfig = () => BiliLoader.api.readConfig(pluginId);
   const ctx = {
     pluginId,
     manifest: BiliLoader.plugins[pluginId].manifest,
-    readConfig,
     config: {
-      get: key => readConfig()[key],
-      set: (key, value) => BiliLoader.api.patchConfig(pluginId, { [key]: value }),
-      patch: changes => BiliLoader.api.patchConfig(pluginId, changes),
+      get(key) {
+        assertActive();
+        return readConfig(pluginId, true)[key];
+      },
+      set: (key, value) => ctx.config.patch({ [key]: value }),
+      patch(changes) {
+        assertActive();
+        return patchConfig(pluginId, changes);
+      },
       onChange(listener) {
         assertActive();
         const unsubscribe = onConfigChange(pluginId, listener);
@@ -45,6 +50,9 @@ function createContext(pluginId) {
     ipc: {
       handle(method, handler) {
         assertActive();
+        if (typeof method !== "string" || !method || typeof handler !== "function") {
+          throw new Error("无效的插件 IPC 方法");
+        }
         if (methods.has(method)) throw new Error("重复注册插件方法：" + method);
         if (!methods.size) {
           ipcMain.handle(channel, (event, name, ...args) => {

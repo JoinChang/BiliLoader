@@ -1,6 +1,7 @@
+import { renderDownloadProgress } from "./DownloadProgress.js";
 import { waitForVueAppContext } from "../utils/vueAppReady.js";
 
-export async function showPluginInstallDialog({ onInstalled } = {}) {
+export async function showPluginInstallDialog({ management, onInstalled }) {
   await waitForVueAppContext();
   const { h, render, reactive } = Vue;
   const VDialog = app.__vue_app__.component("VDialog");
@@ -11,8 +12,8 @@ export async function showPluginInstallDialog({ onInstalled } = {}) {
   const state = reactive({
     visible: true,
     remoteInput: "",
-    installingRemote: false,
-    installingLocal: false,
+    installing: null,
+    progress: null,
     status: null,
   });
 
@@ -21,47 +22,32 @@ export async function showPluginInstallDialog({ onInstalled } = {}) {
     render(null, wrapper);
   }
 
-  async function handleRemoteInstall() {
+  async function install(kind) {
     const input = state.remoteInput.trim();
-    if (!input || state.installingRemote) return;
-    state.installingRemote = true;
-    state.status = { type: "info", text: "正在下载并校验插件包..." };
+    if (state.installing || (kind === "remote" && !input)) return;
+    state.installing = kind;
+    state.status = null;
+    const progress = value => { state.progress = value; };
     try {
-      const result = await BiliLoader.api.installPluginFromRemote(input);
+      const result = kind === "remote"
+        ? await management.installPluginFromRemote(input, progress)
+        : await management.installPluginFromLocal(progress);
       if (result.canceled) {
         state.status = { type: "info", text: "已取消安装" };
         return;
       }
-      state.remoteInput = "";
+      if (kind === "remote") state.remoteInput = "";
       const action = result.updated ? "更新" : "安装";
       state.status = {
         type: "success",
         text: `已${action}「${result.name}」v${result.version}，重启客户端后生效。`,
       };
-      await onInstalled?.();
+      await onInstalled?.(result);
     } catch (error) {
       state.status = { type: "error", text: error.message || String(error) };
     } finally {
-      state.installingRemote = false;
-    }
-  }
-
-  async function handleLocalInstall() {
-    if (state.installingLocal) return;
-    state.installingLocal = true;
-    try {
-      const result = await BiliLoader.api.installPluginFromLocal();
-      if (result.canceled) return;
-      const action = result.updated ? "更新" : "安装";
-      state.status = {
-        type: "success",
-        text: `已${action}「${result.name}」v${result.version}，重启客户端后生效。`,
-      };
-      await onInstalled?.();
-    } catch (error) {
-      state.status = { type: "error", text: error.message || String(error) };
-    } finally {
-      state.installingLocal = false;
+      state.installing = null;
+      state.progress = null;
     }
   }
 
@@ -88,22 +74,22 @@ export async function showPluginInstallDialog({ onInstalled } = {}) {
                 h("div", { class: "bl-text-input bl-install-input-wrap" }, [
                   h(VInput, {
                     size: "middle",
-                    disabled: state.installingRemote,
+                    disabled: Boolean(state.installing),
                     placeholder: "例如 owner/repo 或 https://.../plugin.zip",
                     modelValue: state.remoteInput,
                     "onUpdate:modelValue": (val) => {
                       state.remoteInput = val;
                     },
                     onKeydown: (event) => {
-                      if (event.key === "Enter") handleRemoteInstall();
+                      if (event.key === "Enter") install("remote");
                     },
                   }),
                 ]),
                 h(VButton, {
-                  text: state.installingRemote ? "安装中..." : "安装",
+                  text: state.installing === "remote" ? "安装中..." : "安装",
                   type: "pink",
-                  disabled: state.installingRemote || !state.remoteInput.trim(),
-                  onClick: handleRemoteInstall,
+                  disabled: Boolean(state.installing) || !state.remoteInput.trim(),
+                  onClick: () => install("remote"),
                 }),
               ]),
             ]),
@@ -114,12 +100,13 @@ export async function showPluginInstallDialog({ onInstalled } = {}) {
                 "选择包含 manifest.json 的 ZIP 压缩包导入到用户插件目录。"),
               h("div", { class: "mt_sm" }, [
                 h(VButton, {
-                  text: state.installingLocal ? "导入中..." : "选择本地 ZIP 文件",
-                  disabled: state.installingLocal || state.installingRemote,
-                  onClick: handleLocalInstall,
+                  text: state.installing === "local" ? "导入中..." : "选择本地 ZIP 文件",
+                  disabled: Boolean(state.installing),
+                  onClick: () => install("local"),
                 }),
               ]),
             ]),
+            state.progress && renderDownloadProgress(state.progress),
             state.status && h("div", {
               class: ["bl-install-status", `is-${state.status.type}`],
             }, state.status.text),

@@ -4,12 +4,11 @@ import { Notification } from "./renderer/components/index.js";
 
 import { getVueRuntime } from "./renderer/utils/vueRuntime.js";
 import Components from "./renderer/components/index.js";
-import "./renderer/utils/assets.js";
 
 window.BiliComponents = Object.freeze(Components);
 
-(async () => {
-  const isMainPage = location.pathname.endsWith("/index.html");
+export async function start({ plugins, onPluginsStopped, management }) {
+  const isMainPage = Boolean(management);
   const isPlayerPage = location.pathname.endsWith("/player.html");
 
   // 加载 Vue 运行时
@@ -23,7 +22,7 @@ window.BiliComponents = Object.freeze(Components);
   }
 
   const loader = new PluginRendererLoader();
-  const ready = loader.initialize();
+  const ready = loader.initialize(plugins, onPluginsStopped);
   let requested;
   function navigate(url) {
     if (requested?.url === url) return;
@@ -31,7 +30,7 @@ window.BiliComponents = Object.freeze(Components);
     const controller = new AbortController();
     const { signal } = controller;
     const settings = isMainPage && url.includes("#/page/settings");
-    const view = settings ? PluginConfigView.createInstance(signal).catch(error => {
+    const view = settings ? PluginConfigView.createInstance(signal, management, onPluginsStopped).catch(error => {
       console.error("[BiliLoader] 设置页初始化失败", error);
       return null;
     }) : null;
@@ -44,7 +43,7 @@ window.BiliComponents = Object.freeze(Components);
   if (isMainPage) {
     navigation.addEventListener("navigatesuccess", event => navigate(event.target.currentEntry.url));
     ready.then(() => {
-      const count = BiliLoader.pluginOrder.filter(id => !BiliLoader.pluginErrors[id] && !rendererErrors[id]).length;
+      const count = plugins.filter(({ id }) => !rendererErrors[id]).length;
       return new Notification({
         title: "BiliLoader",
         content: `已激活 BiliLoader，共加载 ${count} 个插件`,
@@ -57,4 +56,4 @@ window.BiliComponents = Object.freeze(Components);
     loader.dispose();
   }, { once: true });
   await navigate(location.href);
-})();
+}

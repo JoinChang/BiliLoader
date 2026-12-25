@@ -4,16 +4,34 @@ const fs = require("node:fs");
 const os = require("node:os");
 const path = require("node:path");
 const Module = require("node:module");
+const { pathToFileURL } = require("node:url");
+const vm = require("node:vm");
+const { EventEmitter } = require("node:events");
+const { execFileSync } = require("node:child_process");
 
 const root = fs.mkdtempSync(path.join(os.tmpdir(), "bililoader-test-"));
 after(() => fs.rmSync(root, { recursive: true, force: true }));
 process.env.BILILOADER_PROFILE = root;
 
+// 客户端以 ES 模块加载渲染脚本，测试目录也按同样的方式解析相对导入。
+const rendererRoot = path.join(root, "renderer-test");
+for (const file of ["plugin_loader/renderer.js", "renderer/utils/assets.js", "renderer/utils/config.js"]) {
+  const dest = path.join(rendererRoot, file);
+  fs.mkdirSync(path.dirname(dest), { recursive: true });
+  fs.copyFileSync(path.join(__dirname, "../packages/core/src", file), dest);
+}
+fs.writeFileSync(path.join(rendererRoot, "package.json"), '{"type":"module"}');
+
 // 只替换 Electron 边界，配置、清单、安装和启动均使用真实文件。
+const syncHandlers = new Map();
+const handlers = new Map();
 const electron = {
   app: { getAppPath: () => root, isReady: () => true },
   webContents: { getAllWebContents: () => [] },
-  ipcMain: { on() {}, handle() {} },
+  ipcMain: {
+    on: (channel, fn) => syncHandlers.set(channel, fn),
+    handle: (channel, fn) => handlers.set(channel, fn),
+  },
 };
 const load = Module._load;
 let PluginMainLoader;
@@ -28,18 +46,21 @@ try {
 } finally {
   Module._load = load;
 }
+const BiliLoader = require("../packages/core/src/init/runtime.js");
 BiliLoader.path.builtinPlugins = path.join(root, "builtin");
+const { readConfig, patchConfig } = require("../packages/core/src/init/config.js");
 const manager = require("../packages/core/src/plugin_loader/manager.js");
 const { resolveDependencies, loadPluginsIfEnabled } = require("../packages/core/src/plugin_loader/manifest.js");
 
+let onPluginsStopped;
+
 beforeEach(t => {
   const listeners = new Set();
-  BiliLoader.api.onPluginsStopped = listener => {
+  onPluginsStopped = listener => {
     listeners.add(listener);
     return () => listeners.delete(listener);
   };
   t.after(() => {
-    delete BiliLoader.api.onPluginsStopped;
     assert.equal(listeners.size, 0);
   });
   t.mock.method(electron.webContents, "getAllWebContents", () => [{
@@ -65,32 +86,281 @@ function fixture(dir, id, version, files = {}) {
   fs.writeFileSync(path.join(dir, "renderer.js"), "// " + version);
 }
 
+function pluginZip(id, version, fields) {
+  const cwd = fs.mkdtempSync(path.join(root, "zip-"));
+  fixture(path.join(cwd, id), id, version, fields);
+  const archive = path.join(cwd, "plugin.zip");
+  if (process.platform === "win32") {
+    execFileSync(path.join(process.env.SystemRoot, "System32", "tar.exe"), ["-acf", archive, id], { cwd, windowsHide: true });
+  } else {
+    execFileSync("zip", ["-rq", archive, id], { cwd });
+  }
+  return fs.readFileSync(archive);
+}
+
+function mockDownloads(t, responses) {
+  t.mock.method(require("node:dns").promises, "lookup", async () => [{ address: "1.1.1.1", family: 4 }]);
+  const requests = [];
+  electron.net = {
+    request({ url }) {
+      requests.push(url);
+      const req = new EventEmitter();
+      req.setHeader = req.abort = () => {};
+      req.end = () => {
+        const body = responses.get(url);
+        if (!body) return req.emit("error", new Error("未预期的请求：" + url));
+        const buffer = Buffer.isBuffer(body) ? body : Buffer.from(JSON.stringify(body));
+        const res = new EventEmitter();
+        res.statusCode = 200;
+        res.headers = { "content-length": [String(buffer.length)] };
+        req.emit("response", res);
+        res.emit("data", buffer);
+        res.emit("end");
+      };
+      return req;
+    },
+  };
+  t.after(() => { delete electron.net; });
+  return requests;
+}
+
+test("版本排序忽略构建信息，拒绝残缺和带非法后缀的版本", () => {
+  for (const invalid of ["1.2.3oops", "1.x.3", "1.2", "01.2.3", "1.2.3-beta.01", "1.2.3+"]) {
+    assert.throws(() => manager.compareVersions("1.2.3", invalid), /版本号/);
+  }
+  assert.equal(manager.compareVersions("1.2.3+one", "v1.2.3+two"), 0);
+  assert.ok(manager.compareVersions("1.2.3-beta.9", "1.2.3-beta.10") > 0);
+  assert.ok(manager.compareVersions("1.2.3-beta.10", "1.2.3") > 0);
+});
+
+test("更新按本地来源重新解析，版本变化或新增入口被取消时保留原包，允许重试", async t => {
+  const id = "remote";
+  const dir = path.join(BiliLoader.path.plugins, id);
+  fixture(dir, id, "1.0.0");
+  const source = { type: "github", owner: "author", repo: "project" };
+  const meta = path.join(dir, ".bililoader-source.json");
+  fs.writeFileSync(meta, JSON.stringify(source));
+  const api = "https://api.github.com/repos/author/project/releases/latest";
+  const zip = "https://example.com/release.zip";
+  const release = { tag_name: "v2.0.0+one", assets: [{ name: "plugin.zip", browser_download_url: zip }] };
+  const responses = new Map([[api, release]]);
+  const requests = mockDownloads(t, responses);
+  const info = await manager.checkPluginUpdate(id);
+  assert.equal(info.hasUpdate, true);
+  const options = { currentVersion: info.currentVersion, expectedVersion: info.latestVersion };
+  release.tag_name = "v2.0.1";
+  await assert.rejects(manager.updatePlugin(id, options), /更新目标已变更/);
+  assert.deepEqual(requests, [api, api]);
+  release.tag_name = info.latestVersion;
+  responses.set(zip, pluginZip(id, "2.0.0+two"));
+  await assert.rejects(manager.updatePlugin(id, options), /版本与检查结果不一致/);
+  responses.set(zip, pluginZip(id, "2.0.0+one", {
+    injects: { main: "renderer.js", preload: "renderer.js", pageScripts: ["renderer.js"] },
+  }));
+  let confirm;
+  electron.dialog = { showMessageBox: async (_window, dialog) => {
+    assert.match(dialog.detail, /新增运行范围：main、preload、pageScripts、哔哩哔哩网页帧/);
+    return { response: confirm ? 1 : 0 };
+  } };
+  t.after(() => { delete electron.dialog; });
+  const canceled = await manager.updatePlugin(id, options);
+  assert.equal(canceled.canceled, true);
+  assert.equal(requests.at(-1), zip);
+  assert.equal(manager.listPlugins().plugins[0].version, "1.0.0");
+  confirm = true;
+  const progress = [];
+  const running = manager.updatePlugin(id, options, value => progress.push(value));
+  assert.throws(() => manager.uninstallPlugin(id), /正在安装或更新/);
+  await assert.rejects(manager.updatePlugin(id, options), /正在安装或更新/);
+  assert.equal((await running).version, "2.0.0+one");
+  assert.deepEqual([...new Set(progress.map(value => value.phase))],
+    ["resolving", "downloading", "extracting", "verifying", "confirming", "installing"]);
+  assert.ok(progress.some(value => value.percent === 100 && value.receivedBytes === responses.get(zip).length));
+  assert.equal(JSON.parse(fs.readFileSync(meta)).pinnedRef, null);
+  assert.equal(manager.uninstallPlugin(id).pendingRestart, false);
+});
+
+test("插件源逐项报告错误，下载前重新核对来源地址，保持固定引用", async t => {
+  const registryUrl = "https://example.com/index.json";
+  const item = { id: "example", version: "1.0.0", downloadUrl: "https://example.com/plugin.zip" };
+  const entries = [item, { ...item, id: "invalid", version: "1.x.0" }, { ...item, id: "copy" }, { ...item, id: "copy" }];
+  const requests = mockDownloads(t, new Map([[registryUrl, entries]]));
+  const registry = await manager.fetchPluginRegistry(registryUrl);
+  const [valid, invalid, duplicate, second] = registry.plugins;
+  assert.match(invalid.error, /版本号/);
+  assert.match(duplicate.error, /重复/);
+  assert.equal(duplicate.error, second.error);
+  item.downloadUrl = "https://example.com/changed.zip";
+  await assert.rejects(manager.installPluginFromRemote(valid), /插件源或本地版本已变更/);
+  const dir = path.join(BiliLoader.path.plugins, item.id);
+  fixture(dir, item.id, "1.0.0");
+  fs.writeFileSync(path.join(dir, ".bililoader-source.json"), JSON.stringify({
+    type: "github", owner: "author", repo: "pinned", pinnedRef: "dev",
+  }));
+  await assert.rejects(manager.updatePlugin(item.id, { currentVersion: "1.0.0", expectedVersion: "1.1.0" }), /更新目标已变更/);
+  assert.deepEqual(requests, [registryUrl, registryUrl]);
+});
+
+function clientFrame(page) {
+  const frame = { url: "https://bilipc.bilibili.com/" + page };
+  const event = { senderFrame: frame, sender: { mainFrame: frame, isDestroyed: () => false } };
+  const ipc = new EventEmitter();
+  frame.send = (channel, ...args) => ipc.emit(channel, {}, ...args);
+  ipc.sendSync = (channel, ...args) => {
+    const request = { ...event };
+    syncHandlers.get(channel)(request, ...args);
+    return request.returnValue;
+  };
+  ipc.invoke = async (channel, ...args) => handlers.get(channel)(event, ...args);
+  const source = fs.readFileSync(require.resolve("../packages/core/src/init/preload.js"), "utf8");
+  const module = {};
+  new Function("require", "module", source)(() => ({ ipcRenderer: ipc }), module);
+  return { ipc, event, runtime: module.exports };
+}
+
+test("主界面从链接和插件源并行安装时，下载进度按请求返回", async t => {
+  const registryUrl = "https://example.com/registry.json";
+  const direct = "https://example.com/direct.zip";
+  const item = { id: "catalog", version: "1.0.0", downloadUrl: "https://example.com/catalog.zip" };
+  const zip = pluginZip(item.id, item.version);
+  const other = pluginZip("direct", "1.0.0", { description: "direct" });
+  mockDownloads(t, new Map([[registryUrl, [item]], [item.downloadUrl, zip], [direct, other]]));
+  electron.dialog = { showMessageBox: async () => ({ response: 1 }) };
+  t.after(() => { delete electron.dialog; });
+  const { management } = clientFrame("index.html").runtime;
+  const registry = await management.fetchPluginRegistry(registryUrl);
+  const progress = [[], []];
+  const results = await Promise.all([registry.plugins[0], direct].map((input, i) =>
+    management.installPluginFromRemote(input, value => progress[i].push(value))));
+  assert.deepEqual(results.map(result => result.id), ["catalog", "direct"]);
+  for (const [i, file] of [zip, other].entries()) {
+    const downloads = progress[i].filter(value => value.receivedBytes > 0);
+    assert.ok(downloads.some(value => value.receivedBytes === file.length));
+    assert.ok(downloads.every(value => value.totalBytes === file.length));
+  }
+});
+
+test("管理操作仅限主界面，播放窗口和子帧不能读写框架配置", async () => {
+  const index = clientFrame("index.html");
+  const player = clientFrame("player.html");
+  assert.equal((await index.runtime.management.config.read()).enabled, true);
+  assert.equal(player.runtime.management, null);
+  assert.equal(globalThis.BiliLoader, undefined);
+  assert.equal(handlers.has("BiliLoader.BiliLoader.api"), false);
+  for (const method of ["readConfig", "patchConfig", "listPlugins", "relaunch"]) {
+    await assert.rejects(player.ipc.invoke("BiliLoader.manage", method, []), /无效的管理请求/);
+  }
+  await assert.rejects(index.ipc.invoke("BiliLoader.manage", "writeConfig", []), /未知的管理方法/);
+  index.event.senderFrame = { ...index.event.senderFrame };
+  assert.equal(index.ipc.sendSync("BiliLoader.bootstrap"), null);
+  await assert.rejects(index.runtime.management.listPlugins(), /非受信任/);
+});
+
+test("插件配置与 IPC 绑定到自身，停止后拒绝旧引用并解除订阅", async t => {
+  for (const id of ["first", "second"]) {
+    fixture(path.join(BiliLoader.path.plugins, id), id, "1.0.0");
+  }
+  loadPluginsIfEnabled();
+  const { runtime, ipc } = clientFrame("player.html");
+  const first = runtime.pluginBindings("first", new AbortController().signal);
+  const second = runtime.pluginBindings("second", new AbortController().signal);
+  handlers.set("BiliLoader.plugin.first", (_event, method) => method);
+  t.after(() => handlers.delete("BiliLoader.plugin.first"));
+  assert.equal(await first.ipc.invoke("example"), "example");
+  const seen = [];
+  first.config.onChange(value => seen.push(value));
+  await first.config.patch({ enabled: true });
+  assert.deepEqual(await first.config.read(), { enabled: true });
+  assert.deepEqual(await second.config.read(), {});
+  for (const id of ["", null, "missing"]) {
+    await assert.rejects(ipc.invoke("BiliLoader.patchPluginConfig", id, {}), /未激活/);
+    await assert.rejects(ipc.invoke("BiliLoader.rendererConfig", id), /未激活/);
+  }
+  assert.match(ipc.sendSync("BiliLoader.preloadConfig", "first").error, /缺少入口/);
+  ipc.emit("BiliLoader.configChanged", {}, "second", { enabled: false });
+  ipc.emit("BiliLoader.configChanged", {}, "first", { enabled: true });
+  BiliLoader.pluginErrors.first = "failed";
+  ipc.emit("BiliLoader.pluginsStopped", {}, ["first"]);
+  ipc.emit("BiliLoader.configChanged", {}, "first", { enabled: false });
+  assert.deepEqual(seen, [{ enabled: true }]);
+  assert.throws(() => first.ipc.invoke("example"), /已停止/);
+  assert.throws(() => first.config.patch({}), /已停止/);
+  await assert.rejects(ipc.invoke("BiliLoader.rendererConfig", "first"), /未激活/);
+  assert.deepEqual(await second.config.read(), {});
+});
+
+test("Preload 各自使用独立的全局对象，停止时移除本插件样式", async () => {
+  for (const id of ["left", "right"]) {
+    fixture(path.join(BiliLoader.path.plugins, id), id, "1.0.0", { injects: { preload: "renderer.js" } });
+  }
+  loadPluginsIfEnabled();
+  const { runtime, ipc } = clientFrame("player.html");
+  const styles = new Set();
+  const webFrame = {
+    insertCSS(css) {
+      styles.add(css);
+      return css;
+    },
+    removeInsertedCSS: key => styles.delete(key),
+  };
+  const page = new EventTarget();
+  const fetch = async () => ({
+    ok: true,
+    text: async () => `
+      if (globalThis.started || typeof require !== "undefined") throw new Error("共享了执行环境");
+      globalThis.started = true;
+      ctx.insertCSS(ctx.pluginId);
+      await ctx.config.set("owner", ctx.pluginId);
+    `,
+  });
+  const source = fs.readFileSync(require.resolve("../packages/core/src/plugin_loader/preload.js"), "utf8");
+  const module = {};
+  new Function("require", "module", "window", "fetch", source)(
+    () => ({ ipcRenderer: ipc, webFrame }), module, page, fetch);
+  const worlds = new Map();
+  const result = await module.exports(runtime, null, (id, code) => {
+    if (!worlds.has(id)) worlds.set(id, vm.createContext({ AbortController }));
+    return vm.runInContext(code, worlds.get(id));
+  });
+  for (const plugin of result.plugins) {
+    assert.equal(plugin.error, undefined);
+    assert.equal(readConfig(plugin.id).owner, plugin.id);
+  }
+  assert.deepEqual(styles, new Set(["left", "right"]));
+  ipc.emit("BiliLoader.pluginsStopped", {}, ["left"]);
+  assert.deepEqual(styles, new Set(["right"]));
+  page.dispatchEvent(new Event("pagehide"));
+  assert.equal(styles.size, 0);
+});
+
 test("配置按字段合并，默认值不写回，读取失败保留原文件", async t => {
   global.window = {};
-  const source = fs.readFileSync(require.resolve("../packages/core/src/renderer/utils/config.js"));
-  const { ConfigManager } = await import("data:text/javascript;base64," + source.toString("base64"));
+  const { ConfigManager } = await import(pathToFileURL(path.join(rendererRoot, "renderer/utils/config.js")));
   const id = "config-test";
   const dir = path.join(BiliLoader.path.plugins, id);
   fixture(dir, id, "1.0.0", { defaults: "defaults.json" });
   fs.writeFileSync(path.join(dir, "defaults.json"), '{"timeout":900000}');
   loadPluginsIfEnabled();
   const listeners = new Set();
-  const api = BiliLoader.api;
-  api.onConfigChanged = fn => {
-    listeners.add(fn);
-    return () => listeners.delete(fn);
+  const store = {
+    read: () => readConfig(id, true),
+    patch: changes => patchConfig(id, changes),
+    onChange(fn) {
+      listeners.add(fn);
+      return () => listeners.delete(fn);
+    },
   };
   t.mock.method(electron.webContents, "getAllWebContents", () => [{
     isDestroyed: () => false,
     mainFrame: { url: "https://bilipc.bilibili.com/index.html" },
     send(channel, key, saved) {
       if (channel === "BiliLoader.configChanged") {
-        for (const listener of listeners) listener(key, saved);
+        if (key === id) for (const listener of listeners) listener(saved);
       }
     },
   }]);
-  const first = new ConfigManager(id);
-  const second = new ConfigManager(id);
+  const first = new ConfigManager(store);
+  const second = new ConfigManager(store);
   try {
     await Promise.all([first.load(), second.load()]);
     assert.equal(first.get("timeout"), 900000);
@@ -108,7 +378,6 @@ test("配置按字段合并，默认值不写回，读取失败保留原文件",
   } finally {
     first.dispose();
     second.dispose();
-    delete api.onConfigChanged;
     delete global.window;
   }
   assert.equal(listeners.size, 0);
@@ -133,9 +402,9 @@ test("网页主帧和子帧只接收允许在网页执行的脚本配置", t => 
   }
   loadPluginsIfEnabled();
   BiliLoader.pluginErrors.failed = "激活失败";
-  for (const id of ["", "renderer", "main", "failed", "web"]) BiliLoader.api.patchConfig(id, {});
+  for (const id of ["", "renderer", "main", "failed", "web"]) patchConfig(id, {});
   assert.deepEqual(received, [
-    ["client", ""], ["client", "renderer"], ["client", "main"], ["client", "failed"],
+    ["client", ""], ["client", "renderer"], ["client", "main"],
     ["client", "web"], ["child", "web"], ["web", "web"],
   ]);
 });
@@ -143,7 +412,7 @@ test("网页主帧和子帧只接收允许在网页执行的脚本配置", t => 
 test("异步激活失败时逆序释放依赖链，保留无关插件和客户端网络监听", async t => {
   const handlers = new Map();
   const events = [];
-  const app = new (require("node:events").EventEmitter)();
+  const app = new EventEmitter();
   t.mock.method(electron.ipcMain, "handle", (name, fn) => handlers.set(name, fn));
   electron.ipcMain.removeHandler = name => handlers.delete(name);
   electron.app.once = app.once.bind(app);
@@ -171,7 +440,7 @@ test("异步激活失败时逆序释放依赖链，保留无关插件和客户�
   }
   loadPluginsIfEnabled();
   const stopped = [];
-  const unsubscribe = BiliLoader.api.onPluginsStopped(ids => stopped.push(...ids));
+  const unsubscribe = onPluginsStopped(ids => stopped.push(...ids));
   const loader = new PluginMainLoader();
   loader.initialize();
   let listener;
@@ -244,7 +513,7 @@ test("卸载失败展示仍在运行的插件，清理数据失败保留重试�
   const data = path.join(BiliLoader.path.data, id);
   fixture(dir, id, "1.0.0");
   loadPluginsIfEnabled();
-  BiliLoader.api.patchConfig(id, { enabled: true });
+  patchConfig(id, { enabled: true });
   manager.uninstallPlugin(id, { removeData: true });
   const item = () => manager.listPlugins().plugins.find(plugin => plugin.id === id);
   const remove = fs.rmSync;
@@ -271,16 +540,14 @@ test("卸载失败展示仍在运行的插件，清理数据失败保留重试�
 });
 
 async function createRendererLoader() {
-  const source = fs.readFileSync(require.resolve("../packages/core/src/plugin_loader/renderer.js"));
-  const { PluginRendererLoader } = await import("data:text/javascript;base64," + source.toString("base64"));
+  const { PluginRendererLoader } = await import(pathToFileURL(path.join(rendererRoot, "plugin_loader/renderer.js")));
   return new PluginRendererLoader();
 }
 
 test("窗口运行时停止插件只清理其页面和生命周期，后续导航跳过已停止插件", async () => {
   const loader = await createRendererLoader();
   const events = [];
-  BiliLoader.pluginOrder = ["late", "healthy"];
-  for (const id of BiliLoader.pluginOrder) BiliLoader.plugins[id] = { manifest: {} };
+  const plugins = ["late", "healthy"].map(id => ({ id, manifest: {} }));
   loader.activate = (id, plugin, controller) => {
     controller.signal.addEventListener("abort", () => events.push("dispose " + id));
     return {
@@ -293,7 +560,7 @@ test("窗口运行时停止插件只清理其页面和生命周期，后续导�
       },
     };
   };
-  await loader.initialize();
+  await loader.initialize(plugins, onPluginsStopped);
   const first = new AbortController();
   await loader.navigate({ url: "A", signal: first.signal });
   electron.webContents.getAllWebContents()[0].send("BiliLoader.pluginsStopped", ["late"]);
@@ -307,8 +574,7 @@ test("窗口运行时停止插件只清理其页面和生命周期，后续导�
 test("快速导航只卸载一次，并取消已经过期的页面", async () => {
   const loader = await createRendererLoader();
   const events = [];
-  BiliLoader.pluginOrder = ["demo"];
-  BiliLoader.plugins.demo = { manifest: {} };
+  const plugins = [{ id: "demo", manifest: {} }];
   loader.activate = id => ({
     id,
     ctx: { pluginId: id },
@@ -322,7 +588,7 @@ test("快速导航只卸载一次，并取消已经过期的页面", async () =>
       },
     },
   });
-  await loader.initialize();
+  await loader.initialize(plugins, onPluginsStopped);
   let current;
   function navigate(url) {
     current?.abort();

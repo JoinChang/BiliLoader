@@ -1,3 +1,4 @@
+const { getProfilePath } = require("./paths.js");
 const fs = require("fs");
 const path = require("path");
 const os = require("os");
@@ -44,17 +45,26 @@ const verifiedUpdateTargets = new Map();
 let updateInProgress = false;
 const PROGRESS_THROTTLE_MS = 60;
 
+// GitHub 标签允许 v 前缀。排序忽略构建标识，校验安装包时保留它。
+const VERSION_PATTERN = /^[vV]?((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))(?:-([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*))?(?:\+[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?$/;
+
+function parseReleaseTag(version) {
+  const match = typeof version === "string" && VERSION_PATTERN.exec(version);
+  if (!match) return null;
+  const prerelease = match[2] ? match[2].split(".") : [];
+  if (prerelease.some(id => /^0\d+$/.test(id))) return null;
+  return { core: match[1].split("."), prerelease, exact: version.replace(/^v/i, "") };
+}
+
 function parseVersion(version) {
-  const cleaned = String(version || "0.0.0").trim().replace(/^v/i, "").split("+", 1)[0];
-  const dashIndex = cleaned.indexOf("-");
-  const corePart = dashIndex === -1 ? cleaned : cleaned.slice(0, dashIndex);
-  const prereleasePart = dashIndex === -1 ? "" : cleaned.slice(dashIndex + 1);
-  const core = corePart.split(".").map((seg) => {
-    const num = parseInt(seg, 10);
-    return Number.isNaN(num) ? 0 : num;
-  });
-  const prerelease = prereleasePart ? prereleasePart.split(".") : [];
-  return { core, prerelease };
+  const parsed = parseReleaseTag(version);
+  if (!parsed) throw new Error("无效的版本号：" + version);
+  return parsed;
+}
+
+function compareNumeric(left, right) {
+  if (left.length !== right.length) return right.length - left.length;
+  return left === right ? 0 : (right > left ? 1 : -1);
 }
 
 function comparePrerelease(leftIds, rightIds) {
@@ -65,11 +75,11 @@ function comparePrerelease(leftIds, rightIds) {
     const leftId = leftIds[i];
     const rightId = rightIds[i];
     if (leftId === rightId) continue;
-    const leftNum = /^\d+$/.test(leftId) ? Number(leftId) : null;
-    const rightNum = /^\d+$/.test(rightId) ? Number(rightId) : null;
-    if (leftNum !== null && rightNum !== null) return rightNum - leftNum;
-    if (leftNum !== null) return 1;
-    if (rightNum !== null) return -1;
+    const leftNumeric = /^\d+$/.test(leftId);
+    const rightNumeric = /^\d+$/.test(rightId);
+    if (leftNumeric && rightNumeric) return compareNumeric(leftId, rightId);
+    if (leftNumeric) return 1;
+    if (rightNumeric) return -1;
     return rightId > leftId ? 1 : -1;
   }
   return 0;
@@ -78,8 +88,8 @@ function comparePrerelease(leftIds, rightIds) {
 function compareVersions(current, latest) {
   const left = parseVersion(current);
   const right = parseVersion(latest);
-  for (let i = 0; i < Math.max(left.core.length, right.core.length); i++) {
-    const diff = (right.core[i] || 0) - (left.core[i] || 0);
+  for (let i = 0; i < left.core.length; i++) {
+    const diff = compareNumeric(left.core[i], right.core[i]);
     if (diff !== 0) return diff;
   }
   if (left.prerelease.length > 0 && right.prerelease.length === 0) return 1;
@@ -538,9 +548,11 @@ function parseReleasesAtom(xml) {
     if (!linkMatch) continue;
     const htmlUrl = linkMatch[1];
     const tagName = decodeURIComponent(linkMatch[2]);
+    const version = parseReleaseTag(tagName);
+    if (!version) continue;
     releases.push({
       tag_name: tagName,
-      prerelease: parseVersion(tagName).prerelease.length > 0,
+      prerelease: version.prerelease.length > 0,
       draft: false,
       body: "",
       html_url: htmlUrl,
@@ -637,7 +649,7 @@ async function fetchReleasesFromApi() {
       throw new Error("GitHub API 返回格式异常");
     }
     const releases = data
-      .filter((release) => release && !release.draft && release.tag_name)
+      .filter((release) => release && !release.draft && parseReleaseTag(release.tag_name))
       .map((release) => ({
         tag_name: release.tag_name,
         prerelease: Boolean(release.prerelease),
@@ -674,7 +686,7 @@ async function fetchReleaseAssetsFromHtml(tagName) {
 }
 
 async function checkBiliLoaderUpdate({ channel } = {}) {
-  const current = BiliLoader.versions.bili_loader;
+  const current = require("../../package.json").version;
   const resolvedChannel = normalizeUpdateChannel(channel, current);
 
   let published;
@@ -905,7 +917,7 @@ async function updateBiliLoader(zipUrl, onProgress = null) {
   try {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bililoader-update-"));
     const zipPath = path.join(tmpDir, "update.zip");
-    const pendingDir = path.join(BiliLoader.path.profile, "pending-update");
+    const pendingDir = path.join(getProfilePath(), "pending-update");
     log.info("[BiliLoader] 下载更新:", zipUrl);
     emitProgress({ phase: "downloading", receivedBytes: 0, totalBytes: 0, percent: null }, true);
     const stats = await download(zipUrl, zipPath, emitProgress);
@@ -1026,4 +1038,6 @@ module.exports = {
   writePendingManifest,
   verifyPendingManifest,
   compareVersions,
+  parseVersion,
+  createProgressReporter,
 };

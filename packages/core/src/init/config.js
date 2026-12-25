@@ -1,3 +1,4 @@
+const BiliLoader = require("./runtime.js");
 const fs = require("fs");
 const path = require("path");
 const { randomUUID } = require("crypto");
@@ -5,20 +6,20 @@ const log = require("./clientLog.js");
 const defaults = require("./defaults.json");
 
 const electron = require("electron");
-const { isTrustedAppUrl, isBilibiliWebUrl } = require("./security.js");
-const { canInjectWebScripts } = require("../plugin_loader/manifest.js");
+const { isTrustedAppUrl, isClientIndex, isBilibiliWebUrl } = require("./security.js");
 
 const listeners = new Map();
 
 function broadcastConfig(pluginId, config) {
   if (!electron.app.isReady()) return;
-  const sendToWeb = pluginId && canInjectWebScripts(pluginId);
+  if (pluginId && BiliLoader.pluginErrors[pluginId]) return;
+  const sendToWeb = pluginId && BiliLoader.canInjectWebScripts(pluginId);
   for (const wc of electron.webContents.getAllWebContents()) {
     if (wc.isDestroyed()) continue;
     try {
       const main = wc.mainFrame;
       const url = main?.url || wc.getURL();
-      if (isTrustedAppUrl(url) || (sendToWeb && isBilibiliWebUrl(url))) {
+      if ((pluginId ? isTrustedAppUrl(url) : isClientIndex(url)) || (sendToWeb && isBilibiliWebUrl(url))) {
         wc.send("BiliLoader.configChanged", pluginId, config);
       }
       if (!sendToWeb) continue;
@@ -45,7 +46,7 @@ function onConfigChange(pluginId, listener) {
 }
 
 function getDefaultUpdateChannel() {
-  const version = String(globalThis.BiliLoader?.versions?.bili_loader || "");
+  const version = BiliLoader.versions.bili_loader;
   return version.includes("-") ? "beta" : "stable";
 }
 
@@ -70,11 +71,11 @@ function ensureDirectories(paths) {
 }
 
 function getConfigPath(pluginId) {
-  if (pluginId === undefined || pluginId === null || pluginId === "") {
+  if (pluginId === "") {
     return BiliLoader.path.config;
   }
-  if (typeof pluginId !== "string" || !BiliLoader.plugins || !Object.hasOwn(BiliLoader.plugins, pluginId)) {
-    return null;
+  if (typeof pluginId !== "string" || !Object.hasOwn(BiliLoader.plugins, pluginId)) {
+    throw new Error("未知的插件配置");
   }
   const plugin = BiliLoader.plugins[pluginId];
   ensureDirectories([plugin.path.data]);
@@ -99,9 +100,8 @@ function effectiveConfig(pluginId, stored) {
   return { ...base, ...stored };
 }
 
-function readConfig(pluginId, strict = false) {
+function readConfig(pluginId = "", strict = false) {
   const file = getConfigPath(pluginId);
-  if (!file) return {};
   try {
     return effectiveConfig(pluginId, readStoredConfig(file));
   } catch (error) {
@@ -111,20 +111,23 @@ function readConfig(pluginId, strict = false) {
   }
 }
 
-function writeConfig(pluginId, config) {
+// 在主进程一次同步完成读取、合并与替换，避免窗口用旧快照覆盖其他字段。
+function patchConfig(pluginId, changes) {
+  if (!changes || typeof changes !== "object" || Array.isArray(changes)) {
+    throw new Error("无效的配置变更");
+  }
   const file = getConfigPath(pluginId);
-  if (!file || !config || typeof config !== "object" || Array.isArray(config)) return false;
+  const config = { ...readStoredConfig(file), ...changes };
   const temp = file + "." + randomUUID() + ".tmp";
   try {
     fs.writeFileSync(temp, JSON.stringify(config, null, 4), { flag: "wx" });
     fs.renameSync(temp, file);
   } catch (error) {
-    log.error("[BiliLoader] 配置保存失败", error);
     if (error.code !== "EEXIST") fs.rmSync(temp, { force: true });
-    return false;
+    throw error;
   }
   const saved = effectiveConfig(pluginId, config);
-  broadcastConfig(pluginId || "", saved);
+  broadcastConfig(pluginId, saved);
   if (pluginId) {
     for (const listener of listeners.get(pluginId) || []) {
       try { listener(saved); } catch (error) {
@@ -132,18 +135,7 @@ function writeConfig(pluginId, config) {
       }
     }
   }
-  return true;
+  return saved;
 }
 
-// 在主进程一次同步完成读取、合并与替换，避免窗口用旧快照覆盖其他字段。
-function patchConfig(pluginId, changes) {
-  const file = getConfigPath(pluginId);
-  if (!file || !changes || typeof changes !== "object" || Array.isArray(changes)) {
-    throw new Error("无效的配置变更");
-  }
-  const next = { ...readStoredConfig(file), ...changes };
-  if (!writeConfig(pluginId, next)) throw new Error("保存配置失败");
-  return effectiveConfig(pluginId, next);
-}
-
-module.exports = { onConfigChange, ensureDirectories, readConfig, writeConfig, patchConfig };
+module.exports = { onConfigChange, ensureDirectories, readConfig, patchConfig };

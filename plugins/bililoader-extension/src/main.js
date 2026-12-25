@@ -7,8 +7,8 @@ exports.onActivate = (ctx) => {
   stealth.registerRule(ctx);
 };
 
-exports.onBiliAppReady = (app, { readConfig }) => {
-  const timeout = readConfig()["fall-asleep-time"];
+exports.onBiliAppReady = (app, { config }) => {
+  const timeout = config.get("fall-asleep-time");
   if (timeout === undefined) return;
   if (!Number.isInteger(timeout) || timeout < 0 || timeout > 0x7fffffff) {
     throw new Error(`无效的客户端自动休眠时间: ${timeout}`);
@@ -18,8 +18,8 @@ exports.onBiliAppReady = (app, { readConfig }) => {
   app.configService.customConfig.fallAsleepTime = timeout === 0 ? -1 : timeout;
 };
 
-exports.onBrowserWindowCreated = (window, { config, readConfig }) => {
-  const enabled = () => !!readConfig()["stealth-live"];
+exports.onBrowserWindowCreated = (window, { config }) => {
+  const enabled = () => !!config.get("stealth-live");
   stealth.register(window, enabled);
   const unsubscribe = config.onChange(settings => {
     if (settings["stealth-live"]) stealth.register(window, enabled);

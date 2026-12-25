@@ -1,8 +1,10 @@
+const BiliLoader = require("../init/runtime.js");
+const { readConfig } = require("../init/config.js");
 const fs = require("fs");
 const path = require("path");
 const { ipcMain } = require("electron");
 const { log } = require("../logger.js");
-const { isPathWithin, isTrustedMainFrame, isBilibiliWebUrl } = require("../init/security.js");
+const { isPathWithin, isTrustedMainFrame, isClientIndex, isBilibiliWebUrl } = require("../init/security.js");
 
 const PLUGIN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
@@ -273,20 +275,13 @@ function resolveDependencies(plugins, disabled) {
 const earlyScripts = [];
 const pageScriptEntries = [];
 
-function canInjectWebScripts(id) {
-  const plugin = BiliLoader.plugins[id];
-  return !BiliLoader.pluginErrors[id]
-    && plugin.manifest.frames !== "main"
-    && plugin.path.injects.pageScripts.length > 0;
-}
-
 ipcMain.on("BiliLoader.documentStart", event => {
-  if (!isTrustedMainFrame(event)) {
+  if (!isTrustedMainFrame(event) || !isClientIndex(event.senderFrame.url)) {
     event.returnValue = [];
     return;
   }
   event.returnValue = earlyScripts.filter(script => !BiliLoader.pluginErrors[script.id]).map(script => ({
-    ...script, config: BiliLoader.api.readConfig(script.id),
+    ...script, config: readConfig(script.id),
   }));
 });
 
@@ -297,15 +292,15 @@ ipcMain.on("BiliLoader.getPageScripts", event => {
     return;
   }
   event.returnValue = pageScriptEntries.filter(({ id }) =>
-    client ? !BiliLoader.pluginErrors[id] : canInjectWebScripts(id)
+    client ? !BiliLoader.pluginErrors[id] : BiliLoader.canInjectWebScripts(id)
   ).map(script => ({
-    ...script, config: BiliLoader.api.readConfig(script.id),
+    ...script, config: readConfig(script.id),
   }));
 });
 
 // 启动插件加载流程
 function loadPluginsIfEnabled() {
-  const globalConfig = BiliLoader.api.readConfig();
+  const globalConfig = readConfig();
 
   if (!globalConfig?.enabled) {
     log("插件功能未启用");
@@ -342,7 +337,6 @@ module.exports = {
   SOURCE_META_FILE,
   isValidPluginId,
   readPluginFiles,
-  canInjectWebScripts,
   resolveDependencies,
   pendingChanges,
   resolveSafePluginSubpath,

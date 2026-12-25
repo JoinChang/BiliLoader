@@ -1,3 +1,6 @@
+import { ConfigManager } from "../renderer/utils/config.js";
+import { AssetsManager } from "../renderer/utils/assets.js";
+
 export const rendererErrors = Object.create(null);
 
 function report(id, stage, error) {
@@ -28,18 +31,17 @@ export class PluginRendererLoader {
   jobs = new Map();
   scopes = new Map();
 
-  initialize() {
-    for (const id of BiliLoader.pluginOrder) {
-      const scope = { lifetime: new AbortController(), page: null };
+  initialize(plugins, onPluginsStopped) {
+    for (const plugin of plugins) {
+      const { id } = plugin;
+      const scope = { lifetime: new AbortController(), page: null, deps: plugin.manifest.dependencies || [] };
       this.scopes.set(id, scope);
-      const plugin = BiliLoader.plugins[id];
-      const deps = plugin.manifest.dependencies || [];
-      const ready = Promise.all(deps.map(dep => this.jobs.get(dep)));
+      const ready = Promise.all(scope.deps.map(dep => this.jobs.get(dep)));
       this.jobs.set(id, ready.then(() => {
         if (!scope.lifetime.signal.aborted) return this.activate(id, plugin, scope.lifetime);
       }));
     }
-    this.unsubscribe = BiliLoader.api.onPluginsStopped(ids => {
+    this.unsubscribe = onPluginsStopped(ids => {
       for (const id of ids) {
         rendererErrors[id] = "主进程已停止此插件";
         this.stop(id);
@@ -49,25 +51,37 @@ export class PluginRendererLoader {
   }
 
   async activate(id, plugin, controller) {
-    const preloadError = window.BiliLoaderPreloadErrors?.[id];
-    if (preloadError) report(id, "preload", preloadError);
-    if (preloadError || BiliLoader.pluginErrors[id]) return;
-    const failed = plugin.manifest.dependencies?.find(dep => rendererErrors[dep] || BiliLoader.pluginErrors[dep]);
+    if (plugin.error) {
+      rendererErrors[id] = plugin.error;
+      return;
+    }
+    const failed = plugin.manifest.dependencies?.find(dep => rendererErrors[dep]);
     if (failed) {
       report(id, "依赖加载失败", failed);
       return;
     }
-    const path = plugin.path.injects.renderer;
+    const path = plugin.renderer;
     if (!path) return;
     try {
       const module = await import(`bililoader:///${path}`);
       if (controller.signal.aborted) return;
-      const config = new window.BiliConfigManager(id, module.configDefaults);
+      const config = new ConfigManager(plugin.config);
       const ctx = scopedContext({
         pluginId: id,
         manifest: plugin.manifest,
-        config,
-        assets: new window.BiliAssetsManager(id),
+        config: {
+          get: key => config.get(key),
+          set: (key, value) => config.set(key, value),
+          patch: changes => config.patch(changes),
+          onChange: listener => config.onChange(listener),
+        },
+        ipc: {
+          invoke(method, ...args) {
+            if (controller.signal.aborted) throw new Error("插件已停止：" + id);
+            return plugin.ipc.invoke(method, ...args);
+          },
+        },
+        assets: new AssetsManager(id),
       }, controller.signal);
       ctx.onDispose(() => config.dispose());
       await config.load();
@@ -116,7 +130,7 @@ export class PluginRendererLoader {
 
   navigate(page) {
     for (const [id, previous] of this.jobs) {
-      const deps = BiliLoader.plugins[id].manifest.dependencies || [];
+      const { deps } = this.scopes.get(id);
       const next = Promise.all([previous, ...deps.map(dep => this.jobs.get(dep))]);
       this.jobs.set(id, next.then(([entry]) => this.loadPage(entry, page)));
     }

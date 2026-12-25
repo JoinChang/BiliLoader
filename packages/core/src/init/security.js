@@ -61,6 +61,12 @@ function isTrustedAppUrl(rawUrl, clientRoots = null) {
   return false;
 }
 
+function isClientIndex(url) {
+  if (!isTrustedAppUrl(url)) return false;
+  const { protocol, pathname } = new URL(url);
+  return protocol === "file:" ? pathname.endsWith("/index.html") : pathname === "/index.html";
+}
+
 function isBilibiliWebUrl(rawUrl) {
   if (typeof rawUrl !== "string" || !rawUrl) return false;
   let parsed;
@@ -118,6 +124,7 @@ module.exports = {
   TRUSTED_ORIGINS,
   isPathWithin,
   isTrustedAppUrl,
+  isClientIndex,
   isBilibiliWebUrl,
   isTrustedMainFrame,
   assertTrustedMainFrame,

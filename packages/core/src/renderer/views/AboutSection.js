@@ -1,7 +1,7 @@
+import { renderDownloadProgress } from "./DownloadProgress.js";
 import { ConfirmDialog, Margin, Select } from "../components/index.js";
 import {
   UPDATE_CHANNELS,
-  checkUpdate,
   normalizeUpdateChannel,
 } from "../utils/updater.js";
 
@@ -10,14 +10,9 @@ const CHANNEL_OPTIONS = [
   { label: "测试版（Beta）", value: UPDATE_CHANNELS.BETA },
 ];
 
-function formatBytes(bytes) {
-  const value = Number(bytes) || 0;
-  if (value < 1024) return `${value} B`;
-  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
-  return `${(value / (1024 * 1024)).toFixed(2)} MB`;
-}
-
-export function createAboutSection(view) {
+export function createAboutSection(view, management) {
+  const { versions } = management;
+  const currentChannel = () => normalizeUpdateChannel(view.config.get("updateChannel"), versions.bili_loader);
   const { h, reactive } = Vue;
   const VButton = app.__vue_app__.component("VButton");
   const state = reactive({
@@ -26,21 +21,21 @@ export function createAboutSection(view) {
   });
 
   const channelSelect = new Select({
-    defaultValue: normalizeUpdateChannel(view.config.get("updateChannel")),
+    defaultValue: currentChannel(),
     options: CHANNEL_OPTIONS,
     onChange: async (value) => {
       const ok = await view.config.set("updateChannel", value);
       if (!ok) {
-        channelSelect.setValue(normalizeUpdateChannel(view.config.get("updateChannel")));
+        channelSelect.setValue(currentChannel());
       }
     },
     margin: { marginTop: Margin.NONE },
   });
 
   const runtimeText = [
-    `Electron ${BiliLoader.versions.electron}`,
-    `Chromium ${BiliLoader.versions.chrome}`,
-    `Node ${BiliLoader.versions.node}`,
+    `Electron ${versions.electron}`,
+    `Chromium ${versions.chrome}`,
+    `Node ${versions.node}`,
   ].join(" · ");
 
   const AboutPanel = {
@@ -49,7 +44,7 @@ export function createAboutSection(view) {
         h("div", { class: "bl-about-meta" }, [
           h("div", { class: "bl-about-row" }, [
             h("span", { class: "bl-about-label" }, "当前版本"),
-            h("span", { class: "bl-about-value is-version" }, BiliLoader.versions.bili_loader),
+            h("span", { class: "bl-about-value is-version" }, versions.bili_loader),
           ]),
           h("div", { class: "bl-about-row" }, [
             h("span", { class: "bl-about-label" }, "运行环境"),
@@ -64,13 +59,13 @@ export function createAboutSection(view) {
             h(VButton, {
               text: state.updating ? "更新中..." : (state.checking ? "检查中..." : "检查更新"),
               disabled: state.checking || state.updating,
-              onClick: () => handleCheckUpdate(view.config, state),
+              onClick: () => handleCheckUpdate(currentChannel(), state, management),
             }),
           ]),
           h("span", { class: "bl-about-divider", "aria-hidden": "true" }),
           h(VButton, {
             text: "打开配置目录",
-            onClick: () => BiliLoader.api.openProfileFolder(),
+            onClick: () => management.openProfileFolder(),
           }),
         ]),
       ]);
@@ -86,24 +81,23 @@ export function createAboutSection(view) {
 
   return {
     syncConfig() {
-      channelSelect.setValue(normalizeUpdateChannel(view.config.get("updateChannel")));
+      channelSelect.setValue(currentChannel());
     },
   };
 }
 
-async function handleCheckUpdate(config, state) {
+async function handleCheckUpdate(channel, state, management) {
   if (state.checking || state.updating) return;
   state.checking = true;
   try {
-    const channel = normalizeUpdateChannel(config.get("updateChannel"));
-    const result = await checkUpdate({ channel });
+    const result = await management.checkBiliLoaderUpdate({ channel });
     if (result.hasUpdate) {
       await new ConfirmDialog({
         title: "发现新版本",
         content: `当前版本：${result.current}，最新版本：${result.latest}`,
         confirmText: "下载更新",
         cancelText: "暂不更新",
-        onConfirm: () => handleDownloadUpdate(result, state),
+        onConfirm: () => handleDownloadUpdate(result, state, management),
       }).show();
     } else if (!result.latest) {
       const content = result.channel === UPDATE_CHANNELS.STABLE && result.hasPrerelease
@@ -129,7 +123,7 @@ async function handleCheckUpdate(config, state) {
   }
 }
 
-function handleDownloadUpdate(result, aboutState) {
+function handleDownloadUpdate(result, aboutState, management) {
   const { h, render, reactive } = Vue;
   const VDialog = app.__vue_app__.component("VDialog");
   const VButton = app.__vue_app__.component("VButton");
@@ -144,31 +138,21 @@ function handleDownloadUpdate(result, aboutState) {
     error: null,
   });
 
-  let unsubscribe = null;
-
-  function cleanup() {
-    unsubscribe?.();
-    unsubscribe = null;
-    if (aboutState) aboutState.updating = false;
-  }
-
   function close() {
     if (state.phase === "downloading" || state.phase === "extracting") return;
     state.visible = false;
-    cleanup();
     render(null, wrapper);
   }
 
   async function startDownload() {
-    if (aboutState) aboutState.updating = true;
+    aboutState.updating = true;
     state.phase = "downloading";
     state.receivedBytes = 0;
     state.totalBytes = 0;
     state.percent = null;
     state.error = null;
 
-    unsubscribe?.();
-    unsubscribe = BiliLoader.api.onUpdateProgress?.((progress) => {
+    function onProgress(progress) {
       if (!progress || typeof progress !== "object") return;
       if (progress.phase === "downloading" || progress.phase === "extracting") {
         state.phase = progress.phase;
@@ -176,17 +160,17 @@ function handleDownloadUpdate(result, aboutState) {
         state.totalBytes = Number(progress.totalBytes) || 0;
         state.percent = typeof progress.percent === "number" ? progress.percent : null;
       }
-    }) || null;
+    }
 
     try {
-      await BiliLoader.api.updateBiliLoader(result.zipUrl);
+      await management.updateBiliLoader(result.zipUrl, onProgress);
       state.phase = "ready";
       state.percent = 100;
     } catch (e) {
       state.phase = "error";
       state.error = e.message || String(e);
     } finally {
-      cleanup();
+      aboutState.updating = false;
     }
   }
 
@@ -194,11 +178,6 @@ function handleDownloadUpdate(result, aboutState) {
     setup() {
       return () => {
         const busy = state.phase === "downloading" || state.phase === "extracting";
-        const isIndeterminate = state.phase === "downloading" && state.percent === null;
-        const fillWidth = state.phase === "extracting" || state.phase === "ready"
-          ? 100
-          : (typeof state.percent === "number" ? state.percent : 0);
-
         let title = "正在下载更新";
         if (state.phase === "extracting") title = "正在准备更新";
         else if (state.phase === "ready") title = "下载完成";
@@ -206,15 +185,6 @@ function handleDownloadUpdate(result, aboutState) {
 
         let stageText = `正在下载 ${result.latest}...`;
         if (state.phase === "extracting") stageText = "正在解压并校验更新包...";
-
-        let sizeText = "正在连接下载服务器...";
-        if (state.phase === "extracting") {
-          sizeText = state.totalBytes > 0 ? `已下载 ${formatBytes(state.totalBytes)}` : "即将完成";
-        } else if (state.totalBytes > 0) {
-          sizeText = `${formatBytes(state.receivedBytes)} / ${formatBytes(state.totalBytes)}`;
-        } else if (state.receivedBytes > 0) {
-          sizeText = `已下载 ${formatBytes(state.receivedBytes)}`;
-        }
 
         return h(VDialog, {
           visible: state.visible,
@@ -228,20 +198,7 @@ function handleDownloadUpdate(result, aboutState) {
         }, {
           default: () => h("div", { class: "content-wrapper" }, [
             h("h3", { class: "b_text text1 text_center mt_sm" }, title),
-            busy && h("div", { class: "bl-update-progress" }, [
-              h("div", { class: "bl-update-progress-head" }, [
-                h("span", { class: "text2" }, stageText),
-                h("span", { class: "bl-update-progress-pct" },
-                  typeof state.percent === "number" ? `${state.percent}%` : ""),
-              ]),
-              h("div", { class: "bl-update-progress-track" }, [
-                h("div", {
-                  class: ["bl-update-progress-fill", isIndeterminate && "is-indeterminate"],
-                  style: isIndeterminate ? undefined : { width: `${fillWidth}%` },
-                }),
-              ]),
-              h("p", { class: "bl-update-progress-meta text3" }, sizeText),
-            ]),
+            busy && renderDownloadProgress(state, stageText),
             state.phase === "ready" && h("p", { class: "b_text text2 text_center mt_md" },
               `${result.latest} 已准备就绪，重启客户端后自动应用。`),
             state.phase === "error" && h("p", { class: "b_text text2 text_center mt_md" },
@@ -255,10 +212,7 @@ function handleDownloadUpdate(result, aboutState) {
               h(VButton, {
                 text: "立即重启",
                 type: "pink",
-                onClick: () => {
-                  cleanup();
-                  BiliLoader.api.relaunch();
-                },
+                onClick: () => management.relaunch(),
               }),
             ]),
             state.phase === "error" && h("div", { class: "mt_xl text_center dialog_btns" }, [

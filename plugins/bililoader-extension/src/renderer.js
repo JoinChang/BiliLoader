@@ -173,7 +173,7 @@ export const onPageLoaded = (url, { onDispose }) => {
 
 // 设置页面加载时触发
 export const onSettingsPageLoaded = async (view, { signal, onDispose }) => {
-  const { getSidebarPages, getSidebarButtons, HOME_TABS, apply } = window.__bililoader_visibility;
+  const { getSidebarPages, getSidebarButtons, HOME_TABS } = window.__bililoader_visibility;
   const rocketSvg = await assets.text("rocket.svg");
   const cdnNodes = await getCdnNodes(assets);
   if (signal.aborted) return;
@@ -201,7 +201,6 @@ export const onSettingsPageLoaded = async (view, { signal, onDispose }) => {
   });
 
   onDispose(config.onChange(key => {
-    if (key.startsWith("hide-")) apply();
     if (key === "custom-cdn-video") videoCdn.applyNodesFromConfig();
     if (key === "custom-cdn-live") liveCdn.applyNodesFromConfig();
   }));

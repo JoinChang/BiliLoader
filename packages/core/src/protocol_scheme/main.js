@@ -1,3 +1,4 @@
+const BiliLoader = require("../init/runtime.js");
 const { protocol, net } = require("electron");
 const fs = require("fs");
 const path = require("path");

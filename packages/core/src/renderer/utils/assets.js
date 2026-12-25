@@ -18,5 +18,3 @@ export class AssetsManager {
     return text;
   }
 }
-
-Object.defineProperty(window, "BiliAssetsManager", { value: AssetsManager, writable: false, configurable: false });

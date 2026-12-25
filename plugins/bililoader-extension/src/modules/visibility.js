@@ -44,13 +44,12 @@
   }
 
   function apply() {
-    const config = window.__bililoader_pluginConfig__["bililoader-extension"];
-    const pages = config["hide-sidebar-pages"] || [];
-    const buttons = config["hide-sidebar-buttons"] || [];
+    const pages = ctx.config.get("hide-sidebar-pages") || [];
+    const buttons = ctx.config.get("hide-sidebar-buttons") || [];
     for (const { el, value } of getSidebarPages()) setHidden(el, pages.includes(value));
     for (const { el, value } of getSidebarButtons()) setHidden(el, buttons.includes(value));
 
-    const hidden = config["hide-home-tabs"] || [];
+    const hidden = ctx.config.get("hide-home-tabs") || [];
     for (const nav of document.querySelectorAll(".app_home .vui_tabs--nav")) {
       const items = Array.from(nav.querySelectorAll(":scope > .vui_tabs--nav-item"));
       const recommend = items.find(el => el.textContent.trim() === "推荐");
@@ -64,7 +63,7 @@
     }
   }
 
-  window.__bililoader_visibility = { getSidebarPages, getSidebarButtons, HOME_TABS, apply };
+  window.__bililoader_visibility = { getSidebarPages, getSidebarButtons, HOME_TABS };
 
   // 在浏览器绘制前处理新挂载的导航。信息流卡片更新时跳过整页扫描。
   const targets = ".app_sidebar--pages-wrap, .app_sidebar--settings, .app_home .vui_tabs--nav";
@@ -79,5 +78,6 @@
     }
   });
   observer.observe(document, { childList: true, subtree: true });
+  ctx.config.onChange(apply);
   apply();
 })();
