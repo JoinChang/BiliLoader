@@ -14,6 +14,8 @@
     "url": "https://github.com/JoinChang/BiliLoader.git"
   },
   "scripts": {
-    "setup": "node scripts/install.js"
+    "setup": "node scripts/install.js",
+    "pack": "node scripts/pack-release.mjs",
+    "release": "node scripts/release.mjs"
   }
 }

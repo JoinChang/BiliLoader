@@ -7,7 +7,7 @@ const profilePath = getProfilePath();
 
 // 检查并应用待处理的更新
 const { applyPendingUpdate } = require("./init/updater.js");
-const homePath = path.resolve(__dirname, "../..");
+const homePath = path.resolve(__dirname, "../../..");
 applyPendingUpdate(profilePath, homePath);
 
 // 读取配置（仅读一次）
