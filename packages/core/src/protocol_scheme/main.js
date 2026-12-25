@@ -1,7 +1,9 @@
 const { app, protocol, net } = require("electron");
+const fs = require("fs");
 const path = require("path");
 const { pathToFileURL } = require("url");
 const { linuxPort } = require("../init/paths.js");
+const { isPathWithin } = require("../init/security.js");
 
 app.on("ready", () => {
   const schemes = ["local"];
@@ -26,38 +28,98 @@ protocol.registerSchemesAsPrivileged([
 ]);
 
 /**
- * 校验解析后的路径是否在基目录内，防止路径穿越
+ * 校验解析后的路径及其真实路径是否在基目录内，防止路径穿越与符号链接逃逸
  */
 function safePath(baseDir, filePath) {
+  if (typeof baseDir !== "string" || typeof filePath !== "string") return null;
+  if (filePath.includes("\0")) return null;
   const resolved = path.resolve(baseDir, filePath);
-  if (!resolved.startsWith(path.resolve(baseDir) + path.sep) && resolved !== path.resolve(baseDir)) {
+  if (!isPathWithin(resolved, baseDir)) {
     return null;
   }
-  return resolved;
+  try {
+    const realBase = fs.realpathSync(baseDir);
+    const realTarget = fs.realpathSync(resolved);
+    if (!isPathWithin(realTarget, realBase)) {
+      return null;
+    }
+    return realTarget;
+  } catch {
+    return null;
+  }
+}
+
+function decodeRawPath(pathname) {
+  let decoded;
+  try {
+    decoded = decodeURIComponent(pathname.slice(1));
+  } catch {
+    return null;
+  }
+  if (decoded.includes("\0")) return null;
+  return decoded;
+}
+
+function getAllowedPluginDirs() {
+  const dirs = [];
+  if (BiliLoader.path?.root) dirs.push(BiliLoader.path.root);
+  const loadedPlugins = BiliLoader.plugins || {};
+  for (const id of Object.keys(loadedPlugins)) {
+    const pluginDir = loadedPlugins[id]?.path?.plugin;
+    if (pluginDir) dirs.push(pluginDir);
+  }
+  return dirs;
+}
+
+function resolveWithinDirs(targetPath, allowedDirs) {
+  if (!targetPath || targetPath.includes("\0")) return null;
+  const resolved = path.resolve(targetPath);
+  for (const dir of allowedDirs) {
+    if (!isPathWithin(resolved, dir)) continue;
+    try {
+      const realBase = fs.realpathSync(dir);
+      const realTarget = fs.realpathSync(resolved);
+      if (isPathWithin(realTarget, realBase)) {
+        return realTarget;
+      }
+    } catch {
+      return null;
+    }
+  }
+  return null;
 }
 
 function resolveFile(url) {
-  const { host, pathname } = new URL(url);
-  const filepath = path.normalize(decodeURI(pathname.slice(1)));
-  switch (host) {
+  let parsed;
+  try {
+    parsed = new URL(url);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "local:") return null;
+
+  const rawPath = decodeRawPath(parsed.pathname);
+  if (rawPath === null) return null;
+
+  switch (parsed.host) {
     case "root":
-      return safePath(BiliLoader.path.root, filepath);
-    case "profile":
-      return linuxPort ? null : safePath(BiliLoader.path.profile, filepath);
+      return safePath(BiliLoader.path.root, path.normalize(rawPath));
     case "plugin": {
-      const [pluginId, ...parts] = filepath.split(path.sep);
+      const normalized = path.normalize(rawPath);
+      const [pluginId, ...parts] = normalized.split(path.sep);
+      if (!pluginId || !Object.hasOwn(BiliLoader.plugins || {}, pluginId)) return null;
       const assets = BiliLoader.plugins[pluginId]?.path?.assets;
-      return assets && safePath(assets, parts.join(path.sep));
+      return assets ? safePath(assets, parts.join(path.sep)) : null;
     }
+    case "":
+      // 空 host 仅用于已加载的核心或启用插件的脚本模块路径，不允许访问配置或 userData 目录。
+      return resolveWithinDirs(rawPath, getAllowedPluginDirs());
     default:
-      if (host) return linuxPort ? null : safePath(path.join(app.getPath("userData"), host), filepath);
-      // 空 host 表示插件脚本的绝对路径。
-      const resolved = path.resolve(filepath);
-      const allowed = [BiliLoader.path.root, BiliLoader.path.plugins, BiliLoader.path.builtinPlugins];
-      if (!linuxPort) allowed.push(BiliLoader.path.profile);
-      return allowed.some(dir => resolved.startsWith(path.resolve(dir) + path.sep)) ? resolved : null;
+      return null;
   }
 }
+
+exports.resolveFile = resolveFile;
 
 exports.protocolRegister = (protocol) => {
   if (protocol.isProtocolIntercepted("local")) return;

@@ -3,19 +3,124 @@
  *
  * 旧版（<= 1.16.x）: runtime-dom.esm-bundler.js 独立存在，直接 import
  * 新版（>= 1.17.x）: Vue 内联打包，导出名被压缩
- *   → CDN Vue 提供 mergeProps 等工具函数
- *   → 页面 Vue chunk 的 createApp/h/ref/reactive/Fragment 覆盖核心函数
+ *   → 本地内置 mergeProps 等纯工具函数，不依赖外部 CDN 动态代码
+ *   → 页面 Vue chunk 提供 createApp/h/ref/reactive/Fragment 核心函数
  *   → render polyfill 注入页面 app context
  */
 
-const VUE_CDN_TEMPLATE = "https://unpkg.com/vue@VERSION/dist/vue.esm-browser.prod.js";
-const VUE_CDN_FALLBACK = "https://unpkg.com/vue@3.2.37/dist/vue.esm-browser.prod.js";
+const LEGACY_CDN_CACHE_PREFIX = "bl-vue-cdn-";
+
+function normalizeClass(value) {
+  let res = "";
+  if (typeof value === "string") {
+    res = value;
+  } else if (Array.isArray(value)) {
+    for (let i = 0; i < value.length; i++) {
+      const normalized = normalizeClass(value[i]);
+      if (normalized) res += normalized + " ";
+    }
+  } else if (value && typeof value === "object") {
+    for (const key in value) {
+      if (Object.prototype.hasOwnProperty.call(value, key) && value[key]) {
+        res += key + " ";
+      }
+    }
+  }
+  return res.trim();
+}
+
+function parseStringStyle(cssText) {
+  const ret = {};
+  for (const item of cssText.split(";")) {
+    if (!item) continue;
+    const idx = item.indexOf(":");
+    if (idx <= 0) continue;
+    const key = item.slice(0, idx).trim();
+    const val = item.slice(idx + 1).trim();
+    if (key && key !== "__proto__" && key !== "constructor" && key !== "prototype") {
+      ret[key] = val;
+    }
+  }
+  return ret;
+}
+
+function normalizeStyle(value) {
+  if (Array.isArray(value)) {
+    const res = {};
+    for (let i = 0; i < value.length; i++) {
+      const item = value[i];
+      const normalized = typeof item === "string" ? parseStringStyle(item) : normalizeStyle(item);
+      if (normalized && typeof normalized === "object") {
+        for (const key in normalized) {
+          if (Object.prototype.hasOwnProperty.call(normalized, key)) {
+            res[key] = normalized[key];
+          }
+        }
+      }
+    }
+    return res;
+  }
+  if (typeof value === "string" || (value && typeof value === "object")) {
+    return value;
+  }
+  return undefined;
+}
+
+export function mergeProps(...args) {
+  const ret = {};
+  for (let i = 0; i < args.length; i++) {
+    const toMerge = args[i];
+    if (!toMerge || typeof toMerge !== "object") continue;
+    for (const key in toMerge) {
+      if (!Object.prototype.hasOwnProperty.call(toMerge, key)) continue;
+      if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+      if (key === "class") {
+        if (ret.class !== toMerge.class) {
+          ret.class = normalizeClass([ret.class, toMerge.class]);
+        }
+      } else if (key === "style") {
+        ret.style = normalizeStyle([ret.style, toMerge.style]);
+      } else if (/^on[^a-z]/.test(key)) {
+        const existing = ret[key];
+        const incoming = toMerge[key];
+        if (incoming && existing !== incoming && !(Array.isArray(existing) && existing.includes(incoming))) {
+          ret[key] = existing ? [].concat(existing, incoming) : incoming;
+        }
+      } else if (key !== "") {
+        ret[key] = toMerge[key];
+      }
+    }
+  }
+  return ret;
+}
+
+function nextTick(fn) {
+  const p = Promise.resolve();
+  return fn ? p.then(fn) : p;
+}
+
+function cleanupLegacyCdnCache() {
+  try {
+    const keysToRemove = [];
+    for (let i = 0; i < localStorage.length; i++) {
+      const key = localStorage.key(i);
+      if (key && key.startsWith(LEGACY_CDN_CACHE_PREFIX)) {
+        keysToRemove.push(key);
+      }
+    }
+    for (const key of keysToRemove) {
+      localStorage.removeItem(key);
+    }
+  } catch {}
+}
 
 async function findVueChunk() {
   const entry = document.querySelector("head>script[crossorigin]")?.src;
   if (!entry) throw new Error("Entry script not found");
 
-  const entryText = await (await fetch(entry)).text();
+  const entryResp = await fetch(entry);
+  if (!entryResp.ok) throw new Error(`Entry script fetch failed: HTTP ${entryResp.status}`);
+  const entryText = await entryResp.text();
   const resolveURL = (file) => entry.replace(/[^/]+$/, file);
 
   // 主界面: dynamic import("./index.xxx.js") 再跳转到二级 chunk
@@ -25,7 +130,9 @@ async function findVueChunk() {
   const firstChunk = dynamicMatch?.[1] || staticMatch?.[1];
   if (!firstChunk) throw new Error("Vue chunk not found");
 
-  const chunkText = await (await fetch(resolveURL(firstChunk))).text();
+  const chunkResp = await fetch(resolveURL(firstChunk));
+  if (!chunkResp.ok) throw new Error(`Vue chunk fetch failed: HTTP ${chunkResp.status}`);
+  const chunkText = await chunkResp.text();
 
   // 从行首匹配旧版独立的 runtime-dom，避免在播放器的长行里逐字符重试。
   const legacyMatch = chunkText.match(/^(.+?runtime-dom\.esm-bundler.+?;)/m);
@@ -142,6 +249,7 @@ function createRenderPolyfill(createAppFn) {
 
 export async function getVueRuntime() {
   try {
+    cleanupLegacyCdnCache();
     const chunk = await findVueChunk();
 
     if (chunk.legacy) {
@@ -158,34 +266,18 @@ export async function getVueRuntime() {
       });
     }
 
-    const pageVersion = document.querySelector('#app')?.__vue_app__?.version;
-    const cdnURL = pageVersion
-      ? VUE_CDN_TEMPLATE.replace("VERSION", pageVersion)
-      : VUE_CDN_FALLBACK;
-
-    async function loadCdnVue() {
-      const cacheKey = `bl-vue-cdn-${pageVersion || "3.2.37"}`;
-      const cached = localStorage.getItem(cacheKey);
-      if (cached) {
-        const blob = new Blob([cached], { type: "text/javascript" });
-        return import(URL.createObjectURL(blob));
-      }
-      const text = await fetch(cdnURL).catch(() => fetch(VUE_CDN_FALLBACK)).then(r => r.text());
-      try { localStorage.setItem(cacheKey, text); } catch {}
-      const blob = new Blob([text], { type: "text/javascript" });
-      return import(URL.createObjectURL(blob));
-    }
-
-    const [cdnVue, source, pageMod] = await Promise.all([
-      loadCdnVue(),
-      fetch(chunk.url).then(r => r.text()),
+    const [source, pageMod] = await Promise.all([
+      fetch(chunk.url).then(r => {
+        if (!r.ok) throw new Error(`Vue chunk fetch failed: HTTP ${r.status}`);
+        return r.text();
+      }),
       import(chunk.url),
     ]);
 
     const exportTable = parseExports(source);
     const pageAPIs = findPageVueAPIs(source, pageMod, exportTable);
 
-    const Vue = { ...cdnVue, ...pageAPIs };
+    const Vue = { mergeProps, nextTick, ...pageAPIs };
     Vue.render = createRenderPolyfill(Vue.createApp);
 
     const expected = ['h', 'createApp', 'ref', 'reactive', 'Fragment'];
