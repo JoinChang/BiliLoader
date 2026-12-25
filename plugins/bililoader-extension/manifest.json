@@ -3,7 +3,7 @@
   "id": "bililoader-extension",
   "type": "extension",
   "name": "BiliLoader 附属插件",
-  "version": "0.1.0-beta.1",
+  "version": "0.1.0-beta.2",
   "description": "为哔哩哔哩 PC 客户端添加一些实用功能。",
   "assets": "./assets",
   "injects": {
