@@ -1,6 +1,6 @@
 {
   "name": "bililoader",
-  "version": "0.1.0-beta.2",
+  "version": "0.1.0-beta.3",
   "description": "哔哩哔哩 PC 客户端插件加载器",
   "private": true,
   "author": {
