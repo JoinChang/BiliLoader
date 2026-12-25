@@ -1,6 +1,6 @@
 const { contextBridge, ipcRenderer, webFrame } = require("electron");
 
-module.exports = (async () => {
+module.exports = async (runPluginPreloadScript) => {
   const preloadErrors = {};
 
   for (const [pluginId, plugin] of Object.entries(BiliLoader.plugins)) {
@@ -9,6 +9,7 @@ module.exports = (async () => {
     if (preloadPath) {
       try {
         const response = await fetch(`local:///${preloadPath}`);
+        if (!response.ok) throw new Error(`加载插件 preload 失败: HTTP ${response.status}`);
         const code = await response.text();
         runPluginPreloadScript(code);
       } catch (e) {
@@ -42,4 +43,4 @@ module.exports = (async () => {
     const code = `window.__bililoader_pluginConfig__=window.__bililoader_pluginConfig__||{};window.__bililoader_pluginConfig__[${JSON.stringify(pluginId)}]=${JSON.stringify(config)};`;
     webFrame.executeJavaScriptInIsolatedWorld(0, [{ code }]);
   });
-})();
+};

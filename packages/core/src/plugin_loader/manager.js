@@ -1,7 +1,8 @@
 const fs = require("fs");
 const os = require("os");
 const path = require("path");
-const http = require("http");
+const dns = require("dns");
+const net = require("net");
 const https = require("https");
 const electron = require("electron");
 const log = require("../init/clientLog.js");
@@ -20,9 +21,124 @@ const REQUEST_TIMEOUT_MS = 30000;
 const MAX_JSON_BYTES = 5 * 1024 * 1024;
 const MAX_ZIP_BYTES = 50 * 1024 * 1024;
 const MAX_EXTRACTED_PLUGIN_BYTES = 100 * 1024 * 1024;
-const LOCALHOST_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 const GITHUB_SHORTHAND_RE = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:([@#])([^\s]+))?$/;
 const IGNORED_TOP_ENTRIES = new Set(["__MACOSX", ".DS_Store", "Thumbs.db"]);
+
+function isBlockedIpv4(ip) {
+  const parts = String(ip || "").split(".");
+  if (parts.length !== 4) return true;
+  const nums = parts.map((part) => Number(part));
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return true;
+  const [a, b, c] = nums;
+  // 保留 198.18.0.0/15 以兼容 Clash / sing-box TUN Fake-IP
+  if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 192 && b === 0 && (c === 0 || c === 2)) return true;
+  if (a === 198 && b === 51 && c === 100) return true;
+  if (a === 203 && b === 0 && c === 113) return true;
+  return false;
+}
+
+function parseIpv6ToBytes(rawIp) {
+  const ip = String(rawIp || "").replace(/^\[|\]$/g, "").split("%")[0].toLowerCase();
+  if (!ip) return null;
+
+  let work = ip;
+  if (work.includes(".")) {
+    const lastColon = work.lastIndexOf(":");
+    if (lastColon === -1) return null;
+    const ipv4Part = work.slice(lastColon + 1);
+    if (net.isIP(ipv4Part) !== 4) return null;
+    const octets = ipv4Part.split(".").map((n) => Number(n));
+    const hi = ((octets[0] << 8) | octets[1]).toString(16);
+    const lo = ((octets[2] << 8) | octets[3]).toString(16);
+    work = `${work.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+
+  const halves = work.split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+  if ((halves.length === 1 && left.length !== 8) || missing < 0) return null;
+
+  const groups = [...left, ...Array(missing).fill("0"), ...right];
+  if (groups.length !== 8) return null;
+
+  const bytes = new Uint8Array(16);
+  for (let i = 0; i < 8; i++) {
+    if (!/^[0-9a-f]{1,4}$/.test(groups[i])) return null;
+    const val = parseInt(groups[i], 16);
+    bytes[i * 2] = (val >> 8) & 0xff;
+    bytes[i * 2 + 1] = val & 0xff;
+  }
+  return bytes;
+}
+
+function isBlockedIpv6(ip) {
+  const bytes = parseIpv6ToBytes(ip);
+  if (!bytes) return true;
+
+  const isAllZeroPrefix = (count) => {
+    for (let i = 0; i < count; i++) {
+      if (bytes[i] !== 0) return false;
+    }
+    return true;
+  };
+
+  // :: 和 ::1
+  if (isAllZeroPrefix(15) && (bytes[15] === 0 || bytes[15] === 1)) return true;
+  // ::ffff:0:0/96 (IPv4-mapped)
+  if (isAllZeroPrefix(10) && bytes[10] === 0xff && bytes[11] === 0xff) {
+    return isBlockedIpv4(`${bytes[12]}.${bytes[13]}.${bytes[14]}.${bytes[15]}`);
+  }
+  // ::ffff:0:0:0/96 (IPv4-translated)
+  if (isAllZeroPrefix(8) && bytes[8] === 0xff && bytes[9] === 0xff && bytes[10] === 0 && bytes[11] === 0) {
+    return isBlockedIpv4(`${bytes[12]}.${bytes[13]}.${bytes[14]}.${bytes[15]}`);
+  }
+  // 64:ff9b::/96 (NAT64)
+  if (bytes[0] === 0x00 && bytes[1] === 0x64 && bytes[2] === 0xff && bytes[3] === 0x9b && bytes.slice(4, 12).every((b) => b === 0)) {
+    return isBlockedIpv4(`${bytes[12]}.${bytes[13]}.${bytes[14]}.${bytes[15]}`);
+  }
+  // 2002::/16 (6to4)
+  if (bytes[0] === 0x20 && bytes[1] === 0x02) {
+    return isBlockedIpv4(`${bytes[2]}.${bytes[3]}.${bytes[4]}.${bytes[5]}`);
+  }
+  // fc00::/7 (ULA), fe80::/10 (link-local), fec0::/10 (site-local), ff00::/8 (multicast)
+  if ((bytes[0] & 0xfe) === 0xfc) return true;
+  if (bytes[0] === 0xfe && (bytes[1] & 0x80) === 0x80) return true;
+  if (bytes[0] === 0xff) return true;
+  // 2001:db8::/32 (documentation)
+  if (bytes[0] === 0x20 && bytes[1] === 0x01 && bytes[2] === 0x0d && bytes[3] === 0xb8) return true;
+  return false;
+}
+
+function isBlockedIp(rawIp) {
+  const ip = String(rawIp || "").replace(/^\[|\]$/g, "");
+  const family = net.isIP(ip);
+  if (family === 4) return isBlockedIpv4(ip);
+  if (family === 6) return isBlockedIpv6(ip);
+  return false;
+}
+
+function isBlockedHostname(rawHost) {
+  const host = String(rawHost || "").replace(/^\[|\]$/g, "").replace(/\.+$/, "").toLowerCase();
+  if (!host) return true;
+  if (
+    host === "localhost"
+    || host.endsWith(".localhost")
+    || host.endsWith(".local")
+    || host.endsWith(".internal")
+    || host.endsWith(".home.arpa")
+  ) {
+    return true;
+  }
+  if (net.isIP(host)) return isBlockedIp(host);
+  return false;
+}
 
 function validateRemoteUrl(rawUrl) {
   let parsed;
@@ -31,9 +147,48 @@ function validateRemoteUrl(rawUrl) {
   } catch {
     throw new Error(`无效的链接地址: ${rawUrl}`);
   }
-  if (parsed.protocol === "https:") return parsed;
-  if (parsed.protocol === "http:" && LOCALHOST_HOSTS.has(parsed.hostname)) return parsed;
-  throw new Error(`不支持的协议或非加密地址: ${parsed.protocol}//${parsed.hostname}`);
+  if (parsed.protocol !== "https:") {
+    throw new Error(`仅支持 HTTPS 远程地址: ${parsed.protocol}//${parsed.hostname}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error("不支持携带凭据的远程地址");
+  }
+  if (isBlockedHostname(parsed.hostname)) {
+    throw new Error(`不允许访问本地或内网地址: ${parsed.hostname}`);
+  }
+  return parsed;
+}
+
+async function resolveSafeRemoteUrl(rawUrl, { allowProxyDnsFallback = false } = {}) {
+  const parsed = validateRemoteUrl(rawUrl);
+  const host = parsed.hostname.replace(/^\[|\]$/g, "");
+  const literalFamily = net.isIP(host);
+  if (literalFamily) {
+    return { parsed, address: host, family: literalFamily };
+  }
+
+  let records;
+  try {
+    records = await dns.promises.lookup(host, { all: true, verbatim: true });
+  } catch (err) {
+    if (allowProxyDnsFallback && electron?.session?.defaultSession?.resolveProxy) {
+      const proxy = await electron.session.defaultSession.resolveProxy(parsed.toString()).catch(() => "DIRECT");
+      if (typeof proxy === "string" && proxy.trim() && proxy.trim().toUpperCase() !== "DIRECT") {
+        return { parsed, address: null, family: 0 };
+      }
+    }
+    throw err;
+  }
+
+  if (!Array.isArray(records) || records.length === 0) {
+    throw new Error(`域名解析失败: ${parsed.hostname}`);
+  }
+  for (const record of records) {
+    if (isBlockedIp(record.address)) {
+      throw new Error(`拒绝访问解析到内网或受限地址的域名: ${parsed.hostname}`);
+    }
+  }
+  return { parsed, address: records[0].address, family: records[0].family };
 }
 
 function compareVersions(current, latest) {
@@ -183,8 +338,8 @@ function canUseElectronNet() {
   return Boolean(electron?.net && typeof electron.net.request === "function" && electron.app?.isReady?.());
 }
 
-function requestViaElectronNet(url, { headers = {}, destFile = null, maxBytes = MAX_JSON_BYTES } = {}) {
-  validateRemoteUrl(url);
+async function requestViaElectronNet(url, { headers = {}, destFile = null, maxBytes = MAX_JSON_BYTES } = {}) {
+  await resolveSafeRemoteUrl(url, { allowProxyDnsFallback: true });
   return new Promise((resolve, reject) => {
     let settled = false;
     let redirects = 0;
@@ -224,13 +379,16 @@ function requestViaElectronNet(url, { headers = {}, destFile = null, maxBytes = 
         finish(new Error("重定向次数过多"));
         return;
       }
-      try {
-        validateRemoteUrl(redirectUrl);
-        req.followRedirect();
-      } catch (err) {
-        req.abort();
-        finish(err);
-      }
+      resolveSafeRemoteUrl(redirectUrl, { allowProxyDnsFallback: true })
+        .then(() => {
+          if (!settled) req.followRedirect();
+        })
+        .catch((err) => {
+          if (!settled) {
+            req.abort();
+            finish(err);
+          }
+        });
     });
 
     req.on("response", (res) => {
@@ -290,12 +448,11 @@ function requestViaElectronNet(url, { headers = {}, destFile = null, maxBytes = 
   });
 }
 
-function requestViaNode(url, { headers = {}, destFile = null, maxBytes = MAX_JSON_BYTES } = {}, redirects = 0) {
+async function requestViaNode(url, { headers = {}, destFile = null, maxBytes = MAX_JSON_BYTES } = {}, redirects = 0) {
   if (redirects > MAX_REDIRECTS) {
-    return Promise.reject(new Error("重定向次数过多"));
+    throw new Error("重定向次数过多");
   }
-  const parsed = validateRemoteUrl(url);
-  const client = parsed.protocol === "http:" ? http : https;
+  const resolved = await resolveSafeRemoteUrl(url);
 
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -316,14 +473,22 @@ function requestViaNode(url, { headers = {}, destFile = null, maxBytes = MAX_JSO
       }
     };
 
-    const req = client.get(parsed, {
+    const req = https.get(resolved.parsed, {
       headers: { "User-Agent": "BiliLoader", ...headers },
       timeout: REQUEST_TIMEOUT_MS,
+      lookup: (_hostname, opts, cb) => {
+        const callback = typeof opts === "function" ? opts : cb;
+        if (opts && typeof opts === "object" && opts.all) {
+          callback(null, [{ address: resolved.address, family: resolved.family }]);
+          return;
+        }
+        callback(null, resolved.address, resolved.family);
+      },
     }, (res) => {
       const statusCode = res.statusCode || 0;
       if (statusCode >= 300 && statusCode < 400 && res.headers.location) {
         res.resume();
-        const nextUrl = new URL(res.headers.location, parsed).toString();
+        const nextUrl = new URL(res.headers.location, resolved.parsed).toString();
         requestViaNode(nextUrl, { headers, destFile, maxBytes }, redirects + 1)
           .then((result) => finish(null, result))
           .catch((err) => finish(err));
@@ -961,20 +1126,17 @@ async function installPluginFromRemote(input, options = {}) {
   }
 }
 
-async function installPluginFromLocal(filePath) {
-  let targetZip = filePath;
-  if (!targetZip) {
-    const focused = electron.BrowserWindow?.getFocusedWindow?.() || undefined;
-    const picked = await electron.dialog.showOpenDialog(focused, {
-      title: "选择插件压缩包",
-      properties: ["openFile"],
-      filters: [{ name: "ZIP 插件包", extensions: ["zip"] }],
-    });
-    if (picked.canceled || !picked.filePaths?.length) {
-      return { canceled: true };
-    }
-    targetZip = picked.filePaths[0];
+async function installPluginFromLocal() {
+  const focused = electron.BrowserWindow?.getFocusedWindow?.() || undefined;
+  const picked = await electron.dialog.showOpenDialog(focused, {
+    title: "选择插件压缩包",
+    properties: ["openFile"],
+    filters: [{ name: "ZIP 插件包", extensions: ["zip"] }],
+  });
+  if (picked.canceled || !picked.filePaths?.length) {
+    return { canceled: true };
   }
+  const targetZip = picked.filePaths[0];
 
   if (!fs.existsSync(targetZip) || !fs.statSync(targetZip).isFile()) {
     throw new Error("选择的插件文件不存在");
@@ -1224,6 +1386,9 @@ async function openPluginFolder(pluginId = null) {
 }
 
 module.exports = {
+  isBlockedIp,
+  validateRemoteUrl,
+  resolveSafeRemoteUrl,
   compareVersions,
   parsePluginSource,
   listPlugins,

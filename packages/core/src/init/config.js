@@ -29,7 +29,12 @@ function ensureDirectories(paths) {
 }
 
 function getConfigPath(pluginId) {
-  if (!pluginId) return BiliLoader.path.config;
+  if (pluginId === undefined || pluginId === null || pluginId === "") {
+    return BiliLoader.path.config;
+  }
+  if (typeof pluginId !== "string" || !BiliLoader.plugins || !Object.hasOwn(BiliLoader.plugins, pluginId)) {
+    return null;
+  }
   const plugin = BiliLoader.plugins[pluginId];
   ensureDirectories([plugin.path.data]);
   return path.join(plugin.path.data, "config.json");
@@ -37,6 +42,7 @@ function getConfigPath(pluginId) {
 
 function readConfig(pluginId) {
   const configPath = getConfigPath(pluginId);
+  if (!configPath) return {};
   try {
     const data = fs.readFileSync(configPath, "utf-8");
     const parsed = JSON.parse(data);
@@ -54,8 +60,11 @@ function readConfig(pluginId) {
 
 function writeConfig(pluginId, config) {
   const configPath = getConfigPath(pluginId);
+  if (!configPath) return false;
   try {
-    fs.writeFileSync(configPath, JSON.stringify(config, null, 4));
+    const serialized = JSON.stringify(config, null, 4);
+    if (typeof serialized !== "string") return false;
+    fs.writeFileSync(configPath, serialized);
     return true;
   } catch (e) {
     log.error(`[BiliLoader] 配置保存失败: ${e}`);

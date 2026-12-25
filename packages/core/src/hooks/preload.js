@@ -43,36 +43,30 @@ if (!isTrustedClientFrame) {
 }
 
 // 框架内部脚本执行
-Object.defineProperty(globalThis, "runPreloadScript", {
-  configurable: false,
-  value: (content) => {
-    const fn = new Function(
-      "require", "process", "Buffer", "global",
-      "setImmediate", "clearImmediate", "exports", "module",
-      content
-    );
-    const exports = {};
-    const module = { exports };
-    fn(require, process, Buffer, globalThis, setImmediate, clearImmediate, exports, module);
-    return module.exports;
-  }
-});
+function runPreloadScript(content) {
+  const fn = new Function(
+    "require", "process", "Buffer", "global",
+    "setImmediate", "clearImmediate", "exports", "module",
+    content
+  );
+  const exports = {};
+  const module = { exports };
+  fn(require, process, Buffer, globalThis, setImmediate, clearImmediate, exports, module);
+  return module.exports;
+}
 
 // 插件 preload 脚本执行
-Object.defineProperty(globalThis, "runPluginPreloadScript", {
-  configurable: false,
-  value: (content) => {
-    const fn = new Function(
-      "contextBridge", "webFrame", "ipcRenderer",
-      "BiliLoader",
-      "exports", "module",
-      content
-    );
-    const exports = {};
-    const module = { exports };
-    return fn(contextBridge, webFrame, ipcRenderer, globalThis.BiliLoader, exports, module);
-  }
-});
+function runPluginPreloadScript(content) {
+  const fn = new Function(
+    "contextBridge", "webFrame", "ipcRenderer",
+    "BiliLoader",
+    "exports", "module",
+    content
+  );
+  const exports = {};
+  const module = { exports };
+  return fn(contextBridge, webFrame, ipcRenderer, globalThis.BiliLoader, exports, module);
+}
 
 // 先安装首屏过滤，再异步加载依赖 DOM、客户端桥接和 Vue 的插件。
 async function loadPreload() {
@@ -85,9 +79,15 @@ async function loadPreload() {
     }
   }
 
-  const initialized = runPreloadScript(await (await fetch(`local://root/src/init/preload.js`)).text());
+  const initRes = await fetch(`local://root/src/init/preload.js`);
+  if (!initRes.ok) throw new Error(`加载 init/preload.js 失败: HTTP ${initRes.status}`);
+  const initialized = runPreloadScript(await initRes.text());
   if (initialized === false) return false;
-  await runPreloadScript(await (await fetch(`local://root/src/plugin_loader/preload.js`)).text());
+
+  const loaderRes = await fetch(`local://root/src/plugin_loader/preload.js`);
+  if (!loaderRes.ok) throw new Error(`加载 plugin_loader/preload.js 失败: HTTP ${loaderRes.status}`);
+  const loadPluginPreloads = runPreloadScript(await loaderRes.text());
+  await loadPluginPreloads(runPluginPreloadScript);
   return true;
 }
 

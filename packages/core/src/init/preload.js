@@ -40,7 +40,6 @@ Object.defineProperty(globalThis, "BiliLoader", {
       readConfig: (...args) => invokeAPI("readConfig", args),
       writeConfig: (...args) => invokeAPI("writeConfig", args),
       openExternal: (...args) => invokeAPI("openExternal", args),
-      openFolder: (...args) => invokeAPI("openFolder", args),
       openProfileFolder: () => invokeAPI("openProfileFolder", []),
       relaunch: () => invokeAPI("relaunch", []),
       checkBiliLoaderUpdate: (...args) => invokeAPI("checkBiliLoaderUpdate", args),
@@ -48,7 +47,7 @@ Object.defineProperty(globalThis, "BiliLoader", {
       listPlugins: () => invokeAPI("listPlugins", []),
       setPluginEnabled: (...args) => invokeAPI("setPluginEnabled", args),
       installPluginFromRemote: (...args) => invokeAPI("installPluginFromRemote", args),
-      installPluginFromLocal: (...args) => invokeAPI("installPluginFromLocal", args),
+      installPluginFromLocal: () => invokeAPI("installPluginFromLocal", []),
       uninstallPlugin: (...args) => invokeAPI("uninstallPlugin", args),
       checkPluginUpdate: (...args) => invokeAPI("checkPluginUpdate", args),
       fetchPluginRegistry: (...args) => invokeAPI("fetchPluginRegistry", args),
@@ -63,8 +62,8 @@ Object.defineProperty(globalThis, "BiliLoader", {
         updateProgressListeners.add(listener);
         return () => updateProgressListeners.delete(listener);
       },
-      setCache: (...args) => invokeAPI("setCache", args),
-      getCache: (...args) => invokeAPI("getCache", args),
+      setCache: (key, value) => invokeAPI("setCache", [key, value]),
+      getCache: (key) => invokeAPI("getCache", [key]),
     },
   }
 });

@@ -30,8 +30,61 @@ const BILILOADER_ROOT = path.resolve(CORE_DIR, "../..");
 const BILILOADER_PROFILE = getProfilePath();
 const clientRoot = electron.app.getAppPath();
 
-// 通用缓存
+// 通用缓存（带键长度、单条体积、总容量与条目数上限）
+const MAX_CACHE_ENTRIES = 256;
+const MAX_CACHE_KEY_LENGTH = 256;
+const MAX_CACHE_VALUE_BYTES = 1024 * 1024;
+const MAX_CACHE_TOTAL_BYTES = 16 * 1024 * 1024;
 const _cache = new Map();
+let _cacheBytes = 0;
+
+function setCache(key, value) {
+  if (typeof key !== "string" || key.length === 0 || key.length > MAX_CACHE_KEY_LENGTH) {
+    throw new Error("无效的缓存键");
+  }
+  const existing = _cache.get(key);
+  if (value === undefined) {
+    if (existing) {
+      _cacheBytes -= existing.size;
+      _cache.delete(key);
+    }
+    return true;
+  }
+  let serialized;
+  try {
+    serialized = JSON.stringify(value);
+  } catch {
+    throw new Error("缓存值无法序列化");
+  }
+  if (typeof serialized !== "string") {
+    throw new Error("缓存值无法序列化");
+  }
+  const size = Buffer.byteLength(serialized, "utf8");
+  if (size > MAX_CACHE_VALUE_BYTES) {
+    throw new Error(`缓存值超过大小上限（最大 ${Math.round(MAX_CACHE_VALUE_BYTES / 1024)}KB）`);
+  }
+  if (existing) {
+    _cacheBytes -= existing.size;
+    _cache.delete(key);
+  }
+  while (_cache.size >= MAX_CACHE_ENTRIES || _cacheBytes + size > MAX_CACHE_TOTAL_BYTES) {
+    const oldestKey = _cache.keys().next().value;
+    if (oldestKey === undefined) break;
+    const oldest = _cache.get(oldestKey);
+    _cacheBytes -= oldest.size;
+    _cache.delete(oldestKey);
+  }
+  _cache.set(key, { value, size });
+  _cacheBytes += size;
+  return true;
+}
+
+function getCache(key) {
+  if (typeof key !== "string" || key.length === 0 || key.length > MAX_CACHE_KEY_LENGTH) {
+    return undefined;
+  }
+  return _cache.get(key)?.value;
+}
 
 function emitUpdateProgress(progress) {
   for (const wc of electron.webContents.getAllWebContents()) {
@@ -66,7 +119,6 @@ const BiliLoader = {
     readConfig,
     writeConfig,
     openExternal: (url) => electron.shell.openExternal(validateExternalUrl(url)),
-    openFolder: (...args) => electron.shell.showItemInFolder(...args),
     openProfileFolder: async () => {
       ensureDirectories([BiliLoader.path.profile]);
       const errMsg = await electron.shell.openPath(BiliLoader.path.profile);
@@ -84,8 +136,8 @@ const BiliLoader = {
     checkPluginUpdate,
     fetchPluginRegistry,
     openPluginFolder,
-    setCache: (key, value) => _cache.set(key, value),
-    getCache: (key) => _cache.get(key),
+    setCache,
+    getCache,
   },
   plugins: Object.create(null),
   pluginErrors: Object.create(null),
@@ -122,7 +174,7 @@ ipcMain.on("BiliLoader.readPluginConfig", (event, pluginId) => {
 
 // API 方法白名单
 const API_WHITELIST = new Set([
-  "readConfig", "writeConfig", "openExternal", "openFolder", "openProfileFolder",
+  "readConfig", "writeConfig", "openExternal", "openProfileFolder",
   "relaunch", "checkBiliLoaderUpdate", "updateBiliLoader", "setCache", "getCache",
   "listPlugins", "setPluginEnabled", "installPluginFromRemote",
   "installPluginFromLocal", "uninstallPlugin", "checkPluginUpdate",

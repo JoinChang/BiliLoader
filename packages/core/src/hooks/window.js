@@ -14,12 +14,17 @@ observeBiliApp(app => loader.onBiliAppReady(app));
 function observeNewBrowserWindow(callback) {
   class BrowserWindow extends NativeBrowserWindow {
     constructor(config) {
+      const webPreferences = config?.webPreferences || {};
+      // 直播间 iframe 等 B 站子帧需要运行 preload 注入只读 pageScripts，仅在未启用 nodeIntegration 时开启子帧 preload。
+      const enableSubFramePreload = !webPreferences.nodeIntegration;
       super({
         ...config,
         webPreferences: {
-          ...config?.webPreferences,
+          ...webPreferences,
           devTools: true,
-          nodeIntegrationInSubFrames: true,
+          nodeIntegrationInSubFrames: enableSubFramePreload
+            ? true
+            : Boolean(webPreferences.nodeIntegrationInSubFrames),
         }
       });
       callback(this);

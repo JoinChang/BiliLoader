@@ -11,21 +11,30 @@ on:
         required: true
         type: string
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   release:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Resolve tag
         id: meta
         shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            TAG="${{ inputs.tag }}"
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
           else
             TAG="${GITHUB_REF_NAME}"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
           fi
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           if [[ "$TAG" == *-* ]]; then
@@ -35,23 +44,27 @@ jobs:
           fi
 
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ steps.meta.outputs.tag }}
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Setup Node.js
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 20
 
       - name: Pack and verify release archive
         shell: bash
+        env:
+          TAG: ${{ steps.meta.outputs.tag }}
         run: |
+          set -euo pipefail
           chmod +x setup.sh
-          node scripts/pack-release.mjs --tag "${{ steps.meta.outputs.tag }}"
+          node scripts/pack-release.mjs --tag "$TAG"
           (cd dist && sha256sum -c SHA256SUMS.txt)
-          unzip -t "dist/BiliLoader-${{ steps.meta.outputs.tag }}.zip" > /dev/null
+          unzip -t "dist/BiliLoader-${TAG}.zip" > /dev/null
 
       - name: Publish GitHub Release
         env:
@@ -60,6 +73,7 @@ jobs:
           IS_PRERELEASE: ${{ steps.meta.outputs.prerelease }}
         shell: bash
         run: |
+          set -euo pipefail
           ZIP_FILE="dist/BiliLoader-${TAG}.zip"
           SUMS_FILE="dist/SHA256SUMS.txt"
           if gh release view "$TAG" > /dev/null 2>&1; then
