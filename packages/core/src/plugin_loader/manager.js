@@ -13,6 +13,7 @@ const {
   getPluginManifest,
   scanAllPlugins,
 } = require("./manifest.js");
+const { isTrustedAppUrl, isSafeExternalUrl } = require("../init/security.js");
 
 const MAX_REDIRECTS = 5;
 const REQUEST_TIMEOUT_MS = 30000;
@@ -709,7 +710,9 @@ function installPluginZipFile(zipPath, sourceMeta) {
 function broadcastGlobalConfig(config) {
   if (!electron?.webContents?.getAllWebContents) return;
   for (const wc of electron.webContents.getAllWebContents()) {
-    wc.send("BiliLoader.configChanged", "", config);
+    if (!wc.isDestroyed() && isTrustedAppUrl(wc.mainFrame?.url || wc.getURL())) {
+      wc.send("BiliLoader.configChanged", "", config);
+    }
   }
 }
 
@@ -799,7 +802,9 @@ function listPlugins() {
       version,
       description: plugin.manifest.description || "",
       author: normalizeAuthor(plugin.manifest.author),
-      homepage: typeof plugin.manifest.homepage === "string" ? plugin.manifest.homepage : null,
+      homepage: typeof plugin.manifest.homepage === "string" && isSafeExternalUrl(plugin.manifest.homepage)
+        ? plugin.manifest.homepage.trim()
+        : null,
       repository: normalizeRepository(plugin.manifest.repository),
       dependencies: deps,
       missingDependencies,
@@ -825,7 +830,9 @@ function listPlugins() {
       version: loaded.manifest?.version || "0.0.0",
       description: loaded.manifest?.description || "",
       author: normalizeAuthor(loaded.manifest?.author),
-      homepage: typeof loaded.manifest?.homepage === "string" ? loaded.manifest.homepage : null,
+      homepage: typeof loaded.manifest?.homepage === "string" && isSafeExternalUrl(loaded.manifest.homepage)
+        ? loaded.manifest.homepage.trim()
+        : null,
       repository: normalizeRepository(loaded.manifest?.repository),
       dependencies: [],
       missingDependencies: [],
@@ -1009,7 +1016,9 @@ function normalizeRegistryPlugin(raw, registryUrl) {
     version: typeof raw.version === "string" ? raw.version.trim() : "",
     description: typeof raw.description === "string" ? raw.description.trim() : "",
     author: normalizeAuthor(raw.author),
-    homepage: typeof raw.homepage === "string" ? raw.homepage.trim() : null,
+    homepage: typeof raw.homepage === "string" && isSafeExternalUrl(raw.homepage)
+      ? raw.homepage.trim()
+      : null,
     repository,
     downloadUrl: downloadUrl || url || null,
     tags: Array.isArray(raw.tags) ? raw.tags.filter((tag) => typeof tag === "string" && tag.trim()) : [],

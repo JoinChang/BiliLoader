@@ -7,6 +7,13 @@ const { ensureDirectories, readConfig, writeConfig } = require("./config.js");
 const { checkBiliLoaderUpdate, updateBiliLoader } = require("./updater.js");
 const { getProfilePath } = require("./paths.js");
 const {
+  isTrustedAppUrl,
+  isBilibiliWebUrl,
+  isTrustedMainFrame,
+  assertTrustedMainFrame,
+  validateExternalUrl,
+} = require("./security.js");
+const {
   listPlugins,
   setPluginEnabled,
   installPluginFromRemote,
@@ -25,6 +32,14 @@ const clientRoot = electron.app.getAppPath();
 
 // 通用缓存
 const _cache = new Map();
+
+function emitUpdateProgress(progress) {
+  for (const wc of electron.webContents.getAllWebContents()) {
+    if (!wc.isDestroyed() && isTrustedAppUrl(wc.mainFrame?.url || wc.getURL())) {
+      wc.send("BiliLoader.updateProgress", progress);
+    }
+  }
+}
 
 // BiliLoader 对象
 const BiliLoader = {
@@ -50,11 +65,17 @@ const BiliLoader = {
   api: {
     readConfig,
     writeConfig,
-    openExternal: (...args) => electron.shell.openExternal(...args),
+    openExternal: (url) => electron.shell.openExternal(validateExternalUrl(url)),
     openFolder: (...args) => electron.shell.showItemInFolder(...args),
+    openProfileFolder: async () => {
+      ensureDirectories([BiliLoader.path.profile]);
+      const errMsg = await electron.shell.openPath(BiliLoader.path.profile);
+      if (errMsg) throw new Error(`打开配置目录失败: ${errMsg}`);
+      return true;
+    },
     relaunch: () => { electron.app.relaunch(); electron.app.quit(); },
     checkBiliLoaderUpdate,
-    updateBiliLoader,
+    updateBiliLoader: (zipUrl) => updateBiliLoader(zipUrl, emitUpdateProgress),
     listPlugins,
     setPluginEnabled,
     installPluginFromRemote,
@@ -83,17 +104,25 @@ globalThis.BiliLoader = BiliLoader;
 const { ipcMain } = require("electron");
 
 ipcMain.on("BiliLoader.BiliLoader.BiliLoader", (event) => {
+  if (!isTrustedMainFrame(event)) {
+    event.returnValue = null;
+    return;
+  }
   const { api, ...safeObj } = BiliLoader;
   event.returnValue = safeObj;
 });
 
 ipcMain.on("BiliLoader.readPluginConfig", (event, pluginId) => {
+  if (!isTrustedMainFrame(event) || typeof pluginId !== "string" || !Object.hasOwn(BiliLoader.plugins, pluginId)) {
+    event.returnValue = {};
+    return;
+  }
   event.returnValue = readConfig(pluginId);
 });
 
 // API 方法白名单
 const API_WHITELIST = new Set([
-  "readConfig", "writeConfig", "openExternal", "openFolder",
+  "readConfig", "writeConfig", "openExternal", "openFolder", "openProfileFolder",
   "relaunch", "checkBiliLoaderUpdate", "updateBiliLoader", "setCache", "getCache",
   "listPlugins", "setPluginEnabled", "installPluginFromRemote",
   "installPluginFromLocal", "uninstallPlugin", "checkPluginUpdate",
@@ -101,24 +130,46 @@ const API_WHITELIST = new Set([
 ]);
 
 ipcMain.handle("BiliLoader.BiliLoader.api", async (event, method, args) => {
+  assertTrustedMainFrame(event, method);
   if (!API_WHITELIST.has(method)) {
     throw new Error(`不允许的 API 方法: ${method}`);
   }
+  const callArgs = args === undefined ? [] : args;
+  if (!Array.isArray(callArgs)) {
+    throw new Error("无效的 API 参数列表");
+  }
   if (method === "writeConfig") {
-    const targetId = args[0];
+    const targetId = callArgs[0];
     const isFrameworkConfig = targetId === "" || targetId === null || targetId === undefined;
-    const isRegisteredPlugin = targetId && BiliLoader.plugins[targetId];
+    const isRegisteredPlugin = typeof targetId === "string" && Object.hasOwn(BiliLoader.plugins, targetId);
     if (!isFrameworkConfig && !isRegisteredPlugin) {
       throw new Error("不允许写入未注册插件的配置");
     }
   }
   try {
-    const result = await Promise.resolve(BiliLoader.api[method](...args));
+    const result = await Promise.resolve(BiliLoader.api[method](...callArgs));
     // 配置写入后广播到所有窗口
     if (method === "writeConfig" && result) {
-      const [pluginId, config] = args;
+      const [pluginId, config] = callArgs;
+      const isGlobal = !pluginId;
       for (const wc of electron.webContents.getAllWebContents()) {
-        wc.send("BiliLoader.configChanged", pluginId ?? "", config);
+        if (wc.isDestroyed()) continue;
+        const mainUrl = wc.mainFrame?.url || wc.getURL();
+        if (isGlobal) {
+          if (isTrustedAppUrl(mainUrl)) {
+            wc.send("BiliLoader.configChanged", "", config);
+          }
+          continue;
+        }
+        if (isTrustedAppUrl(mainUrl) || isBilibiliWebUrl(mainUrl)) {
+          wc.send("BiliLoader.configChanged", pluginId, config);
+        }
+        const frames = wc.mainFrame?.framesInSubtree || [];
+        for (const frame of frames) {
+          if (frame !== wc.mainFrame && isBilibiliWebUrl(frame.url)) {
+            frame.send("BiliLoader.configChanged", pluginId, config);
+          }
+        }
       }
     }
     return result;

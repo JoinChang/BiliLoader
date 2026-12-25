@@ -28,6 +28,8 @@ const PRESERVE_NAMES = new Set([".git", "node_modules"]);
 const IGNORED_TOP_ENTRIES = new Set(["__MACOSX", ".DS_Store", "Thumbs.db"]);
 
 let cachedApiReleases = null;
+let updateInProgress = false;
+const PROGRESS_THROTTLE_MS = 60;
 
 function parseVersion(version) {
   const cleaned = String(version || "0.0.0").trim().replace(/^v/i, "").split("+", 1)[0];
@@ -139,13 +141,31 @@ function getElectronNet() {
   return null;
 }
 
-function downloadViaElectronNet(url, dest) {
+function createProgressReporter(onProgress) {
+  let lastEmitAt = 0;
+  let lastPhase = null;
+  return (payload, force = false) => {
+    if (typeof onProgress !== "function") return;
+    const now = Date.now();
+    if (!force && payload.phase === lastPhase && now - lastEmitAt < PROGRESS_THROTTLE_MS) {
+      return;
+    }
+    lastEmitAt = now;
+    lastPhase = payload.phase;
+    try {
+      onProgress(payload);
+    } catch {}
+  };
+}
+
+function downloadViaElectronNet(url, dest, emitProgress) {
   validateUrl(url);
   const net = getElectronNet();
   return new Promise((resolve, reject) => {
     let settled = false;
     let redirects = 0;
     let receivedBytes = 0;
+    let totalBytes = 0;
     let fileStream = null;
 
     const finish = (err) => {
@@ -159,7 +179,7 @@ function downloadViaElectronNet(url, dest) {
         }
         reject(err);
       } else {
-        resolve();
+        resolve({ receivedBytes, totalBytes: totalBytes || receivedBytes });
       }
     };
 
@@ -193,6 +213,14 @@ function downloadViaElectronNet(url, dest) {
         finish(new Error(`HTTP ${res.statusCode}`));
         return;
       }
+      const resHeaders = normalizeHeaders(res.headers);
+      totalBytes = parseInt(resHeaders["content-length"], 10) || 0;
+      emitProgress({
+        phase: "downloading",
+        receivedBytes: 0,
+        totalBytes,
+        percent: totalBytes > 0 ? 0 : null,
+      }, true);
       fileStream = fs.createWriteStream(dest);
       fileStream.on("error", (err) => {
         req.abort();
@@ -206,8 +234,22 @@ function downloadViaElectronNet(url, dest) {
           return;
         }
         fileStream.write(chunk);
+        emitProgress({
+          phase: "downloading",
+          receivedBytes,
+          totalBytes,
+          percent: totalBytes > 0 ? Math.min(100, Math.round((receivedBytes / totalBytes) * 100)) : null,
+        });
       });
-      res.on("end", () => fileStream.end(() => finish(null)));
+      res.on("end", () => {
+        emitProgress({
+          phase: "downloading",
+          receivedBytes,
+          totalBytes: totalBytes || receivedBytes,
+          percent: 100,
+        }, true);
+        fileStream.end(() => finish(null));
+      });
       res.on("error", (err) => finish(err));
     });
 
@@ -216,7 +258,7 @@ function downloadViaElectronNet(url, dest) {
   });
 }
 
-function downloadViaNode(url, dest, redirects = 0) {
+function downloadViaNode(url, dest, emitProgress, redirects = 0) {
   if (redirects > MAX_REDIRECTS) {
     return Promise.reject(new Error("重定向次数过多"));
   }
@@ -224,9 +266,10 @@ function downloadViaNode(url, dest, redirects = 0) {
   return new Promise((resolve, reject) => {
     let settled = false;
     let receivedBytes = 0;
+    let totalBytes = 0;
     let fileStream = null;
 
-    const finish = (err) => {
+    const finish = (err, result) => {
       if (settled) return;
       settled = true;
       if (err) {
@@ -236,7 +279,7 @@ function downloadViaNode(url, dest, redirects = 0) {
         }
         reject(err);
       } else {
-        resolve();
+        resolve(result || { receivedBytes, totalBytes: totalBytes || receivedBytes });
       }
     };
 
@@ -247,7 +290,7 @@ function downloadViaNode(url, dest, redirects = 0) {
       if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
         res.resume();
         const nextUrl = new URL(res.headers.location, parsed).toString();
-        downloadViaNode(nextUrl, dest, redirects + 1).then(() => finish(null), finish);
+        downloadViaNode(nextUrl, dest, emitProgress, redirects + 1).then((r) => finish(null, r), finish);
         return;
       }
       if (res.statusCode !== 200) {
@@ -255,6 +298,14 @@ function downloadViaNode(url, dest, redirects = 0) {
         finish(new Error(`HTTP ${res.statusCode}`));
         return;
       }
+      const resHeaders = normalizeHeaders(res.headers);
+      totalBytes = parseInt(resHeaders["content-length"], 10) || 0;
+      emitProgress({
+        phase: "downloading",
+        receivedBytes: 0,
+        totalBytes,
+        percent: totalBytes > 0 ? 0 : null,
+      }, true);
       fileStream = fs.createWriteStream(dest);
       fileStream.on("error", (err) => {
         req.destroy();
@@ -268,8 +319,22 @@ function downloadViaNode(url, dest, redirects = 0) {
           return;
         }
         fileStream.write(chunk);
+        emitProgress({
+          phase: "downloading",
+          receivedBytes,
+          totalBytes,
+          percent: totalBytes > 0 ? Math.min(100, Math.round((receivedBytes / totalBytes) * 100)) : null,
+        });
       });
-      res.on("end", () => fileStream.end(() => finish(null)));
+      res.on("end", () => {
+        emitProgress({
+          phase: "downloading",
+          receivedBytes,
+          totalBytes: totalBytes || receivedBytes,
+          percent: 100,
+        }, true);
+        fileStream.end(() => finish(null));
+      });
       res.on("error", finish);
     });
 
@@ -278,8 +343,10 @@ function downloadViaNode(url, dest, redirects = 0) {
   });
 }
 
-function download(url, dest) {
-  return getElectronNet() ? downloadViaElectronNet(url, dest) : downloadViaNode(url, dest);
+function download(url, dest, emitProgress) {
+  return getElectronNet()
+    ? downloadViaElectronNet(url, dest, emitProgress)
+    : downloadViaNode(url, dest, emitProgress);
 }
 
 function fetchTextViaElectronNet(url, headers = {}) {
@@ -645,18 +712,32 @@ function syncDirectoryPreserving(srcDir, destDir) {
 /**
  * 下载并准备更新，下次启动时应用
  */
-async function updateBiliLoader(zipUrl) {
+async function updateBiliLoader(zipUrl, onProgress = null) {
   validateUrl(zipUrl);
+  if (updateInProgress) {
+    throw new Error("更新正在下载中，请稍候");
+  }
+  updateInProgress = true;
 
+  const emitProgress = createProgressReporter(onProgress);
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "bililoader-update-"));
   const zipPath = path.join(tmpDir, "update.zip");
   const pendingDir = path.join(BiliLoader.path.profile, "pending-update");
 
   try {
     log.info("[BiliLoader] 下载更新:", zipUrl);
-    await download(zipUrl, zipPath);
+    emitProgress({ phase: "downloading", receivedBytes: 0, totalBytes: 0, percent: null }, true);
+    const stats = await download(zipUrl, zipPath, emitProgress);
 
     log.info("[BiliLoader] 解压更新");
+    emitProgress({
+      phase: "extracting",
+      receivedBytes: stats.receivedBytes,
+      totalBytes: stats.totalBytes,
+      percent: 100,
+    }, true);
+    await new Promise((resolve) => setImmediate(resolve));
+
     const extractDir = path.join(tmpDir, "extracted");
     fs.mkdirSync(extractDir, { recursive: true });
     extractZip(zipPath, extractDir);
@@ -669,9 +750,19 @@ async function updateBiliLoader(zipUrl) {
     fs.rmSync(pendingDir, { recursive: true, force: true });
     fs.renameSync(stagingPending, pendingDir);
 
+    emitProgress({
+      phase: "ready",
+      receivedBytes: stats.receivedBytes,
+      totalBytes: stats.totalBytes,
+      percent: 100,
+    }, true);
     log.info("[BiliLoader] 更新已下载，将在下次启动时应用");
     return true;
+  } catch (err) {
+    emitProgress({ phase: "error", message: err.message || String(err) }, true);
+    throw err;
   } finally {
+    updateInProgress = false;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 }

@@ -1,5 +1,46 @@
-// Linux 移植版按会话注册脚本，同一会话还包含站外页面。
-if (process.platform === "linux" && location.protocol !== "file:" && location.origin !== "https://bilipc.bilibili.com") return;
+const { contextBridge, webFrame, ipcRenderer } = require("electron");
+
+const isTrustedClientFrame = process.isMainFrame && (
+  location.origin === "https://bilipc.bilibili.com" || location.protocol === "file:"
+);
+const isBilibiliWebFrame = location.protocol === "https:" && (
+  location.hostname === "bilibili.com" || location.hostname.endsWith(".bilibili.com")
+);
+
+// 仅在受信任客户端主帧或 B 站网页帧内运行，第三方页面与未知来源不注入任何脚本。
+if (!isTrustedClientFrame && !isBilibiliWebFrame) return;
+
+async function injectWorldScripts(entries) {
+  const activePluginIds = new Set();
+  for (const { id, sources, config } of entries) {
+    if (!id || !Array.isArray(sources) || sources.length === 0) continue;
+    activePluginIds.add(id);
+    const init = `window.__bililoader_pluginConfig__ ??= {};
+      window.__bililoader_pluginConfig__[${JSON.stringify(id)}] = ${JSON.stringify(config)};`;
+    try {
+      await webFrame.executeJavaScriptInIsolatedWorld(0, [{ code: [init, ...sources].join("\n;\n") }]);
+    } catch (error) {
+      console.error(`[BiliLoader] 插件 ${id} 页面脚本执行失败`, error);
+    }
+  }
+  return activePluginIds;
+}
+
+// 非受信任主帧（如直播间 iframe、活动页）仅注入只读 pageScripts，不暴露 BiliLoader API、插件 preload 或 renderer。
+if (!isTrustedClientFrame) {
+  const pageScripts = ipcRenderer.sendSync("BiliLoader.getPageScripts");
+  if (Array.isArray(pageScripts) && pageScripts.length > 0) {
+    injectWorldScripts(pageScripts).then((activePluginIds) => {
+      if (activePluginIds.size === 0) return;
+      ipcRenderer.on("BiliLoader.configChanged", (_event, pluginId, config) => {
+        if (!pluginId || !activePluginIds.has(pluginId)) return;
+        const code = `window.__bililoader_pluginConfig__=window.__bililoader_pluginConfig__||{};window.__bililoader_pluginConfig__[${JSON.stringify(pluginId)}]=${JSON.stringify(config)};`;
+        webFrame.executeJavaScriptInIsolatedWorld(0, [{ code }]).catch(() => {});
+      });
+    }).catch((error) => console.error("[BiliLoader] 注入页面脚本失败", error));
+  }
+  return;
+}
 
 // 框架内部脚本执行
 Object.defineProperty(globalThis, "runPreloadScript", {
@@ -18,7 +59,6 @@ Object.defineProperty(globalThis, "runPreloadScript", {
 });
 
 // 插件 preload 脚本执行
-const { contextBridge, webFrame, ipcRenderer } = require("electron");
 Object.defineProperty(globalThis, "runPluginPreloadScript", {
   configurable: false,
   value: (content) => {
@@ -36,28 +76,27 @@ Object.defineProperty(globalThis, "runPluginPreloadScript", {
 
 // 先安装首屏过滤，再异步加载依赖 DOM、客户端桥接和 Vue 的插件。
 async function loadPreload() {
-  if (process.isMainFrame && location.pathname === "/index.html") {
+  const isIndexPage = location.pathname === "/index.html"
+    || (location.protocol === "file:" && location.pathname.endsWith("/index.html"));
+  if (process.isMainFrame && isIndexPage) {
     const scripts = ipcRenderer.sendSync("BiliLoader.documentStart");
-    for (const { id, sources, config } of scripts) {
-      const init = `window.__bililoader_pluginConfig__ ??= {};
-        window.__bililoader_pluginConfig__[${JSON.stringify(id)}] = ${JSON.stringify(config)};`;
-      try {
-        await webFrame.executeJavaScriptInIsolatedWorld(0, [{ code: [init, ...sources].join("\n;\n") }]);
-      } catch (error) {
-        console.error(`[BiliLoader] 插件 ${id} 首屏脚本执行失败`, error);
-      }
+    if (Array.isArray(scripts) && scripts.length > 0) {
+      await injectWorldScripts(scripts);
     }
   }
 
-  runPreloadScript(await (await fetch(`local://root/src/init/preload.js`)).text());
-  return runPreloadScript(await (await fetch(`local://root/src/plugin_loader/preload.js`)).text());
+  const initialized = runPreloadScript(await (await fetch(`local://root/src/init/preload.js`)).text());
+  if (initialized === false) return false;
+  await runPreloadScript(await (await fetch(`local://root/src/plugin_loader/preload.js`)).text());
+  return true;
 }
 
 // 渲染插件依赖 preload 暴露的 API，两个事件的完成顺序不固定。
 const domReady = new Promise(resolve => {
   document.addEventListener("DOMContentLoaded", resolve, { once: true });
 });
-Promise.all([domReady, loadPreload()]).then(() => {
+Promise.all([domReady, loadPreload()]).then(([, ok]) => {
+  if (ok === false) return;
   const script = document.createElement("script");
   script.type = "module";
   script.src = "local://root/src/renderer.js";

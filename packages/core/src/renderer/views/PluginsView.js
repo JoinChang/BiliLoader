@@ -18,6 +18,16 @@ const REGISTRY_SORT_OPTIONS = [
   { label: "可更新优先", value: "updatable-first" },
 ];
 
+function toSafeHttpUrl(rawUrl) {
+  if (typeof rawUrl !== "string" || !rawUrl.trim()) return null;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return parsed.protocol === "https:" || parsed.protocol === "http:" ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
 function compareNames(left, right) {
   return String(left || "").localeCompare(String(right || ""), "zh-Hans-CN");
 }
@@ -652,7 +662,7 @@ export function mountPluginsView(container, { config }) {
       metaParts.push(`${plugin.installSource.owner}/${plugin.installSource.repo}`);
     }
 
-    const homepageUrl = plugin.homepage || plugin.installSource?.repoUrl || null;
+    const homepageUrl = toSafeHttpUrl(plugin.homepage || plugin.installSource?.repoUrl);
 
     return h("div", {
       key: plugin.id,
@@ -885,14 +895,17 @@ export function mountPluginsView(container, { config }) {
           hasUpdate && h("span", { class: "bl-plugin-tag is-warn" }, "可更新"),
         ]),
         item.description && h("p", { class: "bl-plugin-desc text2" }, item.description),
-        (metaParts.length > 0 || item.homepage) && h("div", { class: "bl-plugin-meta text3" }, [
-          metaParts.length > 0 ? h("span", null, metaParts.join(" · ")) : null,
-          item.homepage && h("a", {
-            class: "bl-plugin-link",
-            href: "javascript:void(0)",
-            onClick: () => BiliLoader.api.openExternal(item.homepage),
-          }, "主页"),
-        ]),
+        (() => {
+          const safeHomepage = toSafeHttpUrl(item.homepage);
+          return (metaParts.length > 0 || safeHomepage) && h("div", { class: "bl-plugin-meta text3" }, [
+            metaParts.length > 0 ? h("span", null, metaParts.join(" · ")) : null,
+            safeHomepage && h("a", {
+              class: "bl-plugin-link",
+              href: "javascript:void(0)",
+              onClick: () => BiliLoader.api.openExternal(safeHomepage),
+            }, "主页"),
+          ]);
+        })(),
       ]),
       h("div", { class: "bl-registry-card-actions" }, [
         h(VButton, {

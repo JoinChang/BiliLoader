@@ -679,4 +679,64 @@
         height: 18px;
         background: var(--line_regular);
     }
+
+    .bl-update-progress {
+        margin-top: 16px;
+        text-align: left;
+    }
+
+    .bl-update-progress-head {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 8px;
+        font-size: 13px;
+        line-height: 18px;
+    }
+
+    .bl-update-progress-pct {
+        color: var(--brand_pink);
+        font-weight: 500;
+        font-variant-numeric: tabular-nums;
+    }
+
+    .bl-update-progress-track {
+        position: relative;
+        height: 6px;
+        margin-top: 10px;
+        border-radius: 3px;
+        background: var(--graph_bg_regular);
+        overflow: hidden;
+    }
+
+    .bl-update-progress-fill {
+        height: 100%;
+        border-radius: 3px;
+        background: var(--brand_pink);
+        transition: width 0.15s ease;
+    }
+
+    .bl-update-progress-fill.is-indeterminate {
+        position: absolute;
+        top: 0;
+        left: 0;
+        width: 40%;
+        animation: bl-progress-indeterminate 1.2s ease-in-out infinite;
+    }
+
+    .bl-update-progress-meta {
+        margin: 8px 0 0;
+        font-size: 12px;
+        line-height: 16px;
+        font-variant-numeric: tabular-nums;
+    }
+
+    @keyframes bl-progress-indeterminate {
+        0% {
+            transform: translateX(-100%);
+        }
+        100% {
+            transform: translateX(300%);
+        }
+    }
 }

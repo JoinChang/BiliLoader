@@ -15,15 +15,33 @@ ipcRenderer.on("BiliLoader.configChanged", (_event, pluginId, config) => {
   }
 });
 
+const updateProgressListeners = new Set();
+ipcRenderer.on("BiliLoader.updateProgress", (_event, progress) => {
+  for (const listener of updateProgressListeners) {
+    try {
+      listener(progress);
+    } catch (e) {
+      console.error("[BiliLoader] updateProgress 回调执行失败:", e);
+    }
+  }
+});
+
 // 在 Preload 中注入 BiliLoader 对象
+const coreSnapshot = ipcRenderer.sendSync("BiliLoader.BiliLoader.BiliLoader");
+if (!coreSnapshot || typeof coreSnapshot !== "object") {
+  module.exports = false;
+  return;
+}
+
 Object.defineProperty(globalThis, "BiliLoader", {
   value: {
-    ...ipcRenderer.sendSync("BiliLoader.BiliLoader.BiliLoader"),
+    ...coreSnapshot,
     api: {
       readConfig: (...args) => invokeAPI("readConfig", args),
       writeConfig: (...args) => invokeAPI("writeConfig", args),
       openExternal: (...args) => invokeAPI("openExternal", args),
       openFolder: (...args) => invokeAPI("openFolder", args),
+      openProfileFolder: () => invokeAPI("openProfileFolder", []),
       relaunch: () => invokeAPI("relaunch", []),
       checkBiliLoaderUpdate: (...args) => invokeAPI("checkBiliLoaderUpdate", args),
       updateBiliLoader: (...args) => invokeAPI("updateBiliLoader", args),
@@ -39,6 +57,11 @@ Object.defineProperty(globalThis, "BiliLoader", {
         if (typeof listener !== "function") return () => {};
         configChangedListeners.add(listener);
         return () => configChangedListeners.delete(listener);
+      },
+      onUpdateProgress: (listener) => {
+        if (typeof listener !== "function") return () => {};
+        updateProgressListeners.add(listener);
+        return () => updateProgressListeners.delete(listener);
       },
       setCache: (...args) => invokeAPI("setCache", args),
       getCache: (...args) => invokeAPI("getCache", args),

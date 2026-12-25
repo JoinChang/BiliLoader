@@ -2,6 +2,7 @@ const fs = require("fs");
 const path = require("path");
 const { ipcMain } = require("electron");
 const { log } = require("../logger.js");
+const { isTrustedMainFrame, isBilibiliWebUrl } = require("../init/security.js");
 
 const PLUGIN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
 const SOURCE_META_FILE = ".bililoader-source.json";
@@ -164,8 +165,24 @@ function getPlugins(disabledSet = new Set()) {
 }
 
 const earlyScripts = [];
+const pageScriptEntries = [];
+
 ipcMain.on("BiliLoader.documentStart", event => {
+  if (!isTrustedMainFrame(event)) {
+    event.returnValue = [];
+    return;
+  }
   event.returnValue = earlyScripts.map(script => ({
+    ...script, config: BiliLoader.api.readConfig(script.id),
+  }));
+});
+
+ipcMain.on("BiliLoader.getPageScripts", event => {
+  if (!isTrustedMainFrame(event) && !isBilibiliWebUrl(event.senderFrame?.url)) {
+    event.returnValue = [];
+    return;
+  }
+  event.returnValue = pageScriptEntries.map(script => ({
     ...script, config: BiliLoader.api.readConfig(script.id),
   }));
 });
@@ -192,17 +209,33 @@ function loadPluginsIfEnabled() {
   // 在主进程缓存首屏脚本，页面启动时只需同步获取一次脚本和当前配置。
   for (const [id, plugin] of Object.entries(plugins)) {
     const scripts = plugin.manifest.injects?.documentStart;
-    if (!scripts?.length) continue;
-    try {
-      const sources = scripts.map(file => {
-        const safe = resolveSafePluginSubpath(plugin.path.plugin, file);
-        if (!safe) throw new Error(`首屏脚本路径非法: ${file}`);
-        return fs.readFileSync(safe, "utf8");
-      });
-      earlyScripts.push({ id, sources });
-    } catch (error) {
-      log(`插件 ${id} 首屏脚本读取失败: ${error.message}`);
-      BiliLoader.pluginErrors[id] = error.message;
+    if (scripts?.length) {
+      try {
+        const sources = scripts.map(file => {
+          const safe = resolveSafePluginSubpath(plugin.path.plugin, file);
+          if (!safe) throw new Error(`首屏脚本路径非法: ${file}`);
+          return fs.readFileSync(safe, "utf8");
+        });
+        earlyScripts.push({ id, sources });
+      } catch (error) {
+        log(`插件 ${id} 首屏脚本读取失败: ${error.message}`);
+        BiliLoader.pluginErrors[id] = error.message;
+      }
+    }
+
+    const pageScripts = plugin.manifest.injects?.pageScripts;
+    if (pageScripts?.length) {
+      try {
+        const sources = pageScripts.map(file => {
+          const safe = resolveSafePluginSubpath(plugin.path.plugin, file);
+          if (!safe) throw new Error(`页面脚本路径非法: ${file}`);
+          return fs.readFileSync(safe, "utf8");
+        });
+        pageScriptEntries.push({ id, sources });
+      } catch (error) {
+        log(`插件 ${id} 页面脚本读取失败: ${error.message}`);
+        BiliLoader.pluginErrors[id] = error.message;
+      }
     }
   }
   log(`插件加载完成，共 ${Object.keys(plugins).length} 个插件`);
