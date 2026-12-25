@@ -15,11 +15,12 @@ const VERSION_FILES = [
 ];
 
 function git(args, options = {}) {
-  return execFileSync("git", args, {
+  const out = execFileSync("git", args, {
     cwd: ROOT,
     encoding: "utf8",
     ...options,
-  }).trim();
+  });
+  return typeof out === "string" ? out.trim() : "";
 }
 
 function parseArgs(argv) {
