@@ -87,8 +87,8 @@ const BiliLoader = {
     setCache: (key, value) => _cache.set(key, value),
     getCache: (key) => _cache.get(key),
   },
-  plugins: {},
-  pluginErrors: {},
+  plugins: Object.create(null),
+  pluginErrors: Object.create(null),
 };
 
 // 初始化

@@ -3,7 +3,6 @@ const os = require("os");
 const path = require("path");
 const http = require("http");
 const https = require("https");
-const { execFileSync } = require("child_process");
 const electron = require("electron");
 const log = require("../init/clientLog.js");
 const {
@@ -13,12 +12,14 @@ const {
   getPluginManifest,
   scanAllPlugins,
 } = require("./manifest.js");
-const { isTrustedAppUrl, isSafeExternalUrl } = require("../init/security.js");
+const { isPathWithin, isTrustedAppUrl, isSafeExternalUrl } = require("../init/security.js");
+const { extractZipSafely, validateDirectoryTree } = require("../init/zip.js");
 
 const MAX_REDIRECTS = 5;
 const REQUEST_TIMEOUT_MS = 30000;
 const MAX_JSON_BYTES = 5 * 1024 * 1024;
 const MAX_ZIP_BYTES = 50 * 1024 * 1024;
+const MAX_EXTRACTED_PLUGIN_BYTES = 100 * 1024 * 1024;
 const LOCALHOST_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "[::1]"]);
 const GITHUB_SHORTHAND_RE = /^([A-Za-z0-9_.-]+)\/([A-Za-z0-9_.-]+?)(?:\.git)?(?:([@#])([^\s]+))?$/;
 const IGNORED_TOP_ENTRIES = new Set(["__MACOSX", ".DS_Store", "Thumbs.db"]);
@@ -506,45 +507,14 @@ async function resolveGithubDownload({ owner, repo, ref, isTag }) {
 }
 
 function extractZip(zipPath, destDir) {
-  if (process.platform === "win32") {
-    const systemTar = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe");
-    if (fs.existsSync(systemTar)) {
-      execFileSync(systemTar, ["-xf", zipPath, "-C", destDir], {
-        timeout: 60000,
-        windowsHide: true,
-      });
-      return;
-    }
-    const powershell = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
-    execFileSync(powershell, [
-      "-NoProfile",
-      "-NonInteractive",
-      "-Command",
-      "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory($env:BILILOADER_ZIP_SRC, $env:BILILOADER_ZIP_DEST)",
-    ], {
-      env: { ...process.env, BILILOADER_ZIP_SRC: zipPath, BILILOADER_ZIP_DEST: destDir },
-      timeout: 60000,
-      windowsHide: true,
-    });
-  } else {
-    execFileSync("unzip", ["-o", zipPath, "-d", destDir], { timeout: 60000 });
-  }
+  extractZipSafely(zipPath, destDir, {
+    maxEntries: 3000,
+    maxTotalBytes: MAX_EXTRACTED_PLUGIN_BYTES,
+  });
 }
 
 function validateExtractedTree(rootDir, currentDir = rootDir) {
-  const resolvedRoot = path.resolve(rootDir);
-  for (const entry of fs.readdirSync(currentDir, { withFileTypes: true })) {
-    const entryPath = path.resolve(currentDir, entry.name);
-    if (!entryPath.startsWith(resolvedRoot + path.sep)) {
-      throw new Error(`压缩包包含非法路径: ${entry.name}`);
-    }
-    if (entry.isSymbolicLink()) {
-      throw new Error(`压缩包包含不允许的符号链接: ${entry.name}`);
-    }
-    if (entry.isDirectory()) {
-      validateExtractedTree(rootDir, entryPath);
-    }
-  }
+  validateDirectoryTree(rootDir, currentDir);
 }
 
 function locatePluginRoot(extractDir) {
@@ -629,7 +599,7 @@ function installFromExtractedDir(pluginDir, manifest, sourceMeta) {
   fs.mkdirSync(pluginsRoot, { recursive: true });
 
   const targetDir = path.resolve(pluginsRoot, manifest.id);
-  if (!targetDir.startsWith(pluginsRoot + path.sep)) {
+  if (!isPathWithin(targetDir, pluginsRoot) || targetDir === pluginsRoot) {
     throw new Error(`目标安装路径非法: ${manifest.id}`);
   }
 
@@ -687,7 +657,57 @@ function installFromExtractedDir(pluginDir, manifest, sourceMeta) {
   };
 }
 
-function installPluginZipFile(zipPath, sourceMeta) {
+function isSamePluginSource(existingSource, nextSource) {
+  if (!existingSource || !nextSource) return false;
+  if (existingSource.type === "github" && nextSource.type === "github") {
+    return String(existingSource.owner || "").toLowerCase() === String(nextSource.owner || "").toLowerCase()
+      && String(existingSource.repo || "").toLowerCase() === String(nextSource.repo || "").toLowerCase();
+  }
+  if (existingSource.type === "registry" && nextSource.type === "registry") {
+    return existingSource.registryUrl === nextSource.registryUrl;
+  }
+  if (existingSource.downloadUrl && nextSource.downloadUrl) {
+    return existingSource.downloadUrl === nextSource.downloadUrl;
+  }
+  return false;
+}
+
+function checkOverwriteConfirmation(manifest, sourceMeta, allowOverwrite) {
+  if (allowOverwrite) return null;
+  const scanned = scanAllPlugins();
+  const existing = Object.hasOwn(scanned, manifest.id) ? scanned[manifest.id] : null;
+  if (!existing) return null;
+
+  if (existing.source === "builtin") {
+    return {
+      requiresConfirm: true,
+      confirmReason: "override-builtin",
+      confirmMessage: `安装包内的插件 ID「${manifest.id}」与内置插件「${existing.manifest.name || manifest.id}」相同，继续安装将覆盖内置插件，确认继续吗？`,
+      id: manifest.id,
+      name: manifest.name,
+      version: manifest.version || "0.0.0",
+    };
+  }
+
+  if (existing.source === "user" && !isSamePluginSource(existing.installSource, sourceMeta)) {
+    return {
+      requiresConfirm: true,
+      confirmReason: "overwrite-existing",
+      confirmMessage: `插件「${existing.manifest.name || manifest.id}」（${manifest.id}）已存在且安装来源不同，继续安装将覆盖现有插件，确认继续吗？`,
+      id: manifest.id,
+      name: manifest.name,
+      version: manifest.version || "0.0.0",
+    };
+  }
+
+  return null;
+}
+
+function installPluginZipFile(zipPath, sourceMeta, options = {}) {
+  const expectedId = typeof options.expectedId === "string" && options.expectedId.trim()
+    ? options.expectedId.trim()
+    : null;
+  const allowOverwrite = Boolean(options.allowOverwrite);
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), "bililoader-plugin-"));
   try {
     let actualZipPath = zipPath;
@@ -701,6 +721,13 @@ function installPluginZipFile(zipPath, sourceMeta) {
     validateExtractedTree(extractDir);
     const pluginDir = locatePluginRoot(extractDir);
     const manifest = validatePluginManifest(pluginDir);
+    if (expectedId && manifest.id !== expectedId) {
+      throw new Error(`插件包内声明的 ID（${manifest.id}）与预期 ID（${expectedId}）不一致，已拒绝安装`);
+    }
+    const confirmNeeded = checkOverwriteConfirmation(manifest, sourceMeta, allowOverwrite);
+    if (confirmNeeded) {
+      return confirmNeeded;
+    }
     return installFromExtractedDir(pluginDir, manifest, sourceMeta);
   } finally {
     fs.rmSync(tempRoot, { recursive: true, force: true });
@@ -783,7 +810,7 @@ function listPlugins() {
 
   for (const [id, plugin] of Object.entries(scanned)) {
     seenIds.add(id);
-    const loaded = loadedPlugins[id] || null;
+    const loaded = Object.hasOwn(loadedPlugins, id) ? loadedPlugins[id] : null;
     const enabled = !disabledSet.has(id);
     const version = plugin.manifest.version || "0.0.0";
     const loadedVersion = loaded?.manifest?.version || null;
@@ -794,7 +821,7 @@ function listPlugins() {
     );
 
     const deps = Array.isArray(plugin.manifest.dependencies) ? plugin.manifest.dependencies : [];
-    const missingDependencies = deps.filter((depId) => !scanned[depId] || disabledSet.has(depId));
+    const missingDependencies = deps.filter((depId) => !Object.hasOwn(scanned, depId) || disabledSet.has(depId));
 
     items.push({
       id,
@@ -818,7 +845,7 @@ function listPlugins() {
       loadedVersion,
       pendingRestart,
       uninstalled: false,
-      error: pluginErrors[id] || null,
+      error: Object.hasOwn(pluginErrors, id) ? pluginErrors[id] : null,
     });
   }
 
@@ -867,7 +894,7 @@ function setPluginEnabled(pluginId, enabled) {
     throw new Error(`无效的插件 ID: ${pluginId}`);
   }
   const scanned = scanAllPlugins();
-  if (!scanned[pluginId]) {
+  if (!Object.hasOwn(scanned, pluginId)) {
     throw new Error(`找不到插件: ${pluginId}`);
   }
 
@@ -880,8 +907,13 @@ function setPluginEnabled(pluginId, enabled) {
   return listPlugins();
 }
 
-async function installPluginFromRemote(input) {
+async function installPluginFromRemote(input, options = {}) {
   const parsed = parsePluginSource(input);
+  const expectedId = options?.expectedId
+    || (input && typeof input === "object" ? (input.expectedId || input.id || null) : null);
+  const allowOverwrite = Boolean(
+    options?.allowOverwrite || (input && typeof input === "object" && input.allowOverwrite)
+  );
   let downloadUrl;
   let sourceMeta;
 
@@ -919,8 +951,10 @@ async function installPluginFromRemote(input) {
     const zipPath = path.join(tempDir, "plugin.zip");
     log.info(`[BiliLoader] 下载插件: ${downloadUrl}`);
     await downloadFile(downloadUrl, zipPath);
-    const result = installPluginZipFile(zipPath, sourceMeta);
-    log.info(`[BiliLoader] 插件安装完成: ${result.id}@${result.version}`);
+    const result = installPluginZipFile(zipPath, sourceMeta, { expectedId, allowOverwrite });
+    if (!result.requiresConfirm) {
+      log.info(`[BiliLoader] 插件安装完成: ${result.id}@${result.version}`);
+    }
     return result;
   } finally {
     fs.rmSync(tempDir, { recursive: true, force: true });
@@ -946,10 +980,27 @@ async function installPluginFromLocal(filePath) {
     throw new Error("选择的插件文件不存在");
   }
 
-  const result = installPluginZipFile(targetZip, {
+  const sourceMeta = {
     type: "local",
     fileName: path.basename(targetZip),
-  });
+  };
+  let result = installPluginZipFile(targetZip, sourceMeta, { allowOverwrite: false });
+  if (result.requiresConfirm) {
+    const focused = electron.BrowserWindow?.getFocusedWindow?.() || undefined;
+    const choice = await electron.dialog.showMessageBox(focused, {
+      type: "warning",
+      title: "覆盖插件确认",
+      message: result.confirmMessage,
+      buttons: ["取消", "继续安装"],
+      defaultId: 0,
+      cancelId: 0,
+      noLink: true,
+    });
+    if (choice.response !== 1) {
+      return { canceled: true };
+    }
+    result = installPluginZipFile(targetZip, sourceMeta, { allowOverwrite: true });
+  }
   log.info(`[BiliLoader] 本地插件安装完成: ${result.id}@${result.version}`);
   return { canceled: false, ...result };
 }
@@ -966,7 +1017,7 @@ function uninstallPlugin(pluginId, { removeData = false } = {}) {
   const pluginsRoot = path.resolve(BiliLoader.path.plugins);
   for (const dirPath of userDirs) {
     const resolved = path.resolve(dirPath);
-    if (!resolved.startsWith(pluginsRoot + path.sep)) {
+    if (!isPathWithin(resolved, pluginsRoot) || resolved === pluginsRoot) {
       throw new Error(`拒绝删除非插件目录路径: ${dirPath}`);
     }
     fs.rmSync(resolved, { recursive: true, force: true });
@@ -975,13 +1026,13 @@ function uninstallPlugin(pluginId, { removeData = false } = {}) {
   if (removeData) {
     const dataRoot = path.resolve(BiliLoader.path.data);
     const pluginDataDir = path.resolve(dataRoot, pluginId);
-    if (pluginDataDir.startsWith(dataRoot + path.sep) && fs.existsSync(pluginDataDir)) {
+    if (isPathWithin(pluginDataDir, dataRoot) && pluginDataDir !== dataRoot && fs.existsSync(pluginDataDir)) {
       fs.rmSync(pluginDataDir, { recursive: true, force: true });
     }
   }
 
   const remaining = scanAllPlugins();
-  const restoredBuiltin = Boolean(remaining[pluginId] && remaining[pluginId].source === "builtin");
+  const restoredBuiltin = Boolean(Object.hasOwn(remaining, pluginId) && remaining[pluginId].source === "builtin");
   if (!restoredBuiltin) {
     updateDisabledPlugins((set) => {
       set.delete(pluginId);
@@ -993,7 +1044,7 @@ function uninstallPlugin(pluginId, { removeData = false } = {}) {
   return {
     id: pluginId,
     restoredBuiltin,
-    pendingRestart: Boolean(BiliLoader.plugins?.[pluginId]),
+    pendingRestart: Boolean(BiliLoader.plugins && Object.hasOwn(BiliLoader.plugins, pluginId)),
   };
 }
 
@@ -1157,7 +1208,7 @@ async function openPluginFolder(pluginId = null) {
   let targetDir = BiliLoader.path.plugins;
   if (pluginId) {
     const scanned = scanAllPlugins();
-    const plugin = scanned[pluginId];
+    const plugin = Object.hasOwn(scanned, pluginId) ? scanned[pluginId] : null;
     if (!plugin) {
       throw new Error(`找不到插件: ${pluginId}`);
     }

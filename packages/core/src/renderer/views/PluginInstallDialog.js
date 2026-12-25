@@ -1,4 +1,32 @@
 import { waitForVueAppContext } from "../utils/vueAppReady.js";
+import { ConfirmDialog } from "../components/index.js";
+
+function askOverwriteConfirm(message) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (confirmed) => {
+      if (settled) return;
+      settled = true;
+      resolve(confirmed);
+    };
+    const dialog = new ConfirmDialog({
+      title: "覆盖插件确认",
+      content: message,
+      confirmText: "继续安装",
+      cancelText: "取消",
+      width: 400,
+      danger: true,
+      onConfirm: () => done(true),
+      onCancel: () => done(false),
+    });
+    const origHide = dialog.hide.bind(dialog);
+    dialog.hide = () => {
+      origHide();
+      done(false);
+    };
+    dialog.show();
+  });
+}
 
 export async function showPluginInstallDialog({ onInstalled } = {}) {
   await waitForVueAppContext();
@@ -27,7 +55,15 @@ export async function showPluginInstallDialog({ onInstalled } = {}) {
     state.installingRemote = true;
     state.status = { type: "info", text: "正在下载并校验插件包..." };
     try {
-      const result = await BiliLoader.api.installPluginFromRemote(input);
+      let result = await BiliLoader.api.installPluginFromRemote(input);
+      if (result?.requiresConfirm) {
+        const confirmed = await askOverwriteConfirm(result.confirmMessage);
+        if (!confirmed) {
+          state.status = { type: "info", text: "已取消安装" };
+          return;
+        }
+        result = await BiliLoader.api.installPluginFromRemote(input, { allowOverwrite: true });
+      }
       state.remoteInput = "";
       const action = result.updated ? "更新" : "安装";
       state.status = {

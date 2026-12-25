@@ -1,4 +1,4 @@
-import { Toast } from "../components/index.js";
+import { ConfirmDialog, Toast } from "../components/index.js";
 import { showPluginInstallDialog } from "./PluginInstallDialog.js";
 
 const SORT_ARROW_ICON = '<path fill="none" stroke-linejoin="round" stroke-linecap="round" stroke-width="145.067" stroke="currentColor" d="m341.333 170.667 341.334 341.332-341.334 341.335"></path>';
@@ -17,6 +17,33 @@ const REGISTRY_SORT_OPTIONS = [
   { label: "名称 Z-A", value: "name-desc" },
   { label: "可更新优先", value: "updatable-first" },
 ];
+
+function askOverwriteConfirm(message) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const done = (confirmed) => {
+      if (settled) return;
+      settled = true;
+      resolve(confirmed);
+    };
+    const dialog = new ConfirmDialog({
+      title: "覆盖插件确认",
+      content: message,
+      confirmText: "继续安装",
+      cancelText: "取消",
+      width: 400,
+      danger: true,
+      onConfirm: () => done(true),
+      onCancel: () => done(false),
+    });
+    const origHide = dialog.hide.bind(dialog);
+    dialog.hide = () => {
+      origHide();
+      done(false);
+    };
+    dialog.show();
+  });
+}
 
 function toSafeHttpUrl(rawUrl) {
   if (typeof rawUrl !== "string" || !rawUrl.trim()) return null;
@@ -348,12 +375,17 @@ export function mountPluginsView(container, { config }) {
     try {
       const payload = updateInfo.registryUrl
         ? {
+            expectedId: plugin.id,
+            allowOverwrite: true,
             downloadUrl: updateInfo.downloadUrl,
             repository: updateInfo.repository,
             registryUrl: updateInfo.registryUrl,
           }
         : (updateInfo.source || updateInfo.downloadUrl);
-      const result = await BiliLoader.api.installPluginFromRemote(payload);
+      const result = await BiliLoader.api.installPluginFromRemote(
+        payload,
+        { expectedId: plugin.id, allowOverwrite: true }
+      );
       const nextUpdates = { ...state.updates };
       delete nextUpdates[plugin.id];
       state.updates = nextUpdates;
@@ -492,11 +524,18 @@ export function mountPluginsView(container, { config }) {
     if (state.installingItemKey) return;
     state.installingItemKey = itemKey;
     try {
-      const result = await BiliLoader.api.installPluginFromRemote({
+      const payload = {
+        expectedId: item.id || null,
         downloadUrl: item.downloadUrl,
         repository: item.repository,
         registryUrl: item.registryUrl,
-      });
+      };
+      let result = await BiliLoader.api.installPluginFromRemote(payload);
+      if (result?.requiresConfirm) {
+        const confirmed = await askOverwriteConfirm(result.confirmMessage);
+        if (!confirmed) return;
+        result = await BiliLoader.api.installPluginFromRemote(payload, { allowOverwrite: true });
+      }
       await refreshPlugins();
       Toast.show({ content: `已${result.updated ? "更新" : "安装"}「${result.name}」v${result.version}` });
     } catch (error) {

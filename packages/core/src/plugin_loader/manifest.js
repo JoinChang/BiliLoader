@@ -2,20 +2,47 @@ const fs = require("fs");
 const path = require("path");
 const { ipcMain } = require("electron");
 const { log } = require("../logger.js");
-const { isTrustedMainFrame, isBilibiliWebUrl } = require("../init/security.js");
+const { isPathWithin, isTrustedMainFrame, isBilibiliWebUrl } = require("../init/security.js");
 
 const PLUGIN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
+const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
+const RESERVED_PLUGIN_IDS = new Set([
+  "__proto__",
+  "constructor",
+  "prototype",
+  "toString",
+  "valueOf",
+  "hasOwnProperty",
+  "isPrototypeOf",
+  "propertyIsEnumerable",
+  "toLocaleString",
+]);
 const SOURCE_META_FILE = ".bililoader-source.json";
 
 function isValidPluginId(id) {
-  return typeof id === "string" && id.length > 0 && id.length <= 128 && PLUGIN_ID_RE.test(id) && !id.includes("..");
+  return typeof id === "string"
+    && id.length > 0
+    && id.length <= 128
+    && PLUGIN_ID_RE.test(id)
+    && !id.includes("..")
+    && !id.endsWith(".")
+    && !RESERVED_PLUGIN_IDS.has(id)
+    && !WINDOWS_RESERVED_NAME_RE.test(id);
 }
 
 function resolveSafePluginSubpath(pluginPath, relativePath) {
-  if (typeof relativePath !== "string" || !relativePath.trim()) return null;
+  if (typeof relativePath !== "string" || !relativePath.trim() || relativePath.includes("\0")) return null;
   const root = path.resolve(pluginPath);
   const resolved = path.resolve(root, relativePath);
-  if (resolved !== root && !resolved.startsWith(root + path.sep)) return null;
+  if (!isPathWithin(resolved, root)) return null;
+  try {
+    if (fs.existsSync(resolved)) {
+      if (fs.lstatSync(resolved).isSymbolicLink()) return null;
+      if (!isPathWithin(fs.realpathSync(resolved), fs.realpathSync(root))) return null;
+    }
+  } catch {
+    return null;
+  }
   return resolved;
 }
 
@@ -65,7 +92,8 @@ function readPluginSourceMeta(pluginPath) {
 function safeFile(filePath) {
   if (!filePath) return null;
   try {
-    return fs.statSync(filePath).isFile() ? filePath : null;
+    const stat = fs.lstatSync(filePath);
+    return !stat.isSymbolicLink() && stat.isFile() ? filePath : null;
   } catch {
     return null;
   }
@@ -101,7 +129,7 @@ function buildPluginEntry(pluginPath, manifest, source) {
 
 // 扫描所有已安装插件（profile 用户插件优先于内置插件）
 function scanAllPlugins() {
-  const plugins = {};
+  const plugins = Object.create(null);
   const builtinIds = new Set();
 
   const sources = [
@@ -134,7 +162,7 @@ function scanAllPlugins() {
 // 获取所有待加载插件信息（按依赖拓扑排序，排除已禁用插件）
 function getPlugins(disabledSet = new Set()) {
   const allPlugins = scanAllPlugins();
-  const enabledPlugins = {};
+  const enabledPlugins = Object.create(null);
 
   for (const [id, plugin] of Object.entries(allPlugins)) {
     if (disabledSet.has(id)) {
@@ -146,7 +174,7 @@ function getPlugins(disabledSet = new Set()) {
   }
 
   // 按依赖关系排序（拓扑排序）
-  const sorted = {};
+  const sorted = Object.create(null);
   const visited = new Set();
 
   function visit(id) {
@@ -154,13 +182,13 @@ function getPlugins(disabledSet = new Set()) {
     visited.add(id);
     const deps = enabledPlugins[id]?.manifest?.dependencies || [];
     for (const dep of deps) {
-      if (enabledPlugins[dep]) visit(dep);
+      if (Object.hasOwn(enabledPlugins, dep)) visit(dep);
       else log(`插件 ${id} 依赖 ${dep} 未找到`);
     }
     sorted[id] = enabledPlugins[id];
   }
 
-  for (const id in enabledPlugins) visit(id);
+  for (const id of Object.keys(enabledPlugins)) visit(id);
   return sorted;
 }
 

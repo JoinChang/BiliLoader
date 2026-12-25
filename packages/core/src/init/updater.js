@@ -2,20 +2,21 @@ const fs = require("fs");
 const path = require("path");
 const os = require("os");
 const https = require("https");
-const { execFileSync } = require("child_process");
+const crypto = require("crypto");
 const log = require("./clientLog.js");
+const { isPathWithin } = require("./security.js");
+const { extractZipSafely, validateDirectoryTree } = require("./zip.js");
 
 const GITHUB_REPO = "JoinChang/BiliLoader";
+const REPO_PATH_PREFIX = `/${GITHUB_REPO.toLowerCase()}/`;
+const API_REPO_PATH_PREFIX = `/repos/${GITHUB_REPO.toLowerCase()}/`;
 const RELEASES_API = `https://api.github.com/repos/${GITHUB_REPO}/releases?per_page=20`;
 const RELEASES_ATOM_URL = `https://github.com/${GITHUB_REPO}/releases.atom`;
 const UPDATE_CHANNELS = Object.freeze({
   STABLE: "stable",
   BETA: "beta",
 });
-const ALLOWED_HOSTS = new Set([
-  "github.com",
-  "api.github.com",
-  "codeload.github.com",
+const REDIRECT_ASSET_HOSTS = new Set([
   "objects.githubusercontent.com",
   "release-assets.githubusercontent.com",
   "github-releases.githubusercontent.com",
@@ -23,11 +24,24 @@ const ALLOWED_HOSTS = new Set([
 const MAX_REDIRECTS = 5;
 const REQUEST_TIMEOUT_MS = 60000;
 const MAX_UPDATE_BYTES = 100 * 1024 * 1024;
+const MAX_EXTRACTED_BYTES = 256 * 1024 * 1024;
 const MAX_TEXT_BYTES = 2 * 1024 * 1024;
 const PRESERVE_NAMES = new Set([".git", "node_modules"]);
 const IGNORED_TOP_ENTRIES = new Set(["__MACOSX", ".DS_Store", "Thumbs.db"]);
+const PENDING_MANIFEST_FILE = ".bililoader-update-manifest.json";
+const ALLOWED_UPDATE_TOP_ENTRIES = new Set([
+  "packages",
+  "plugins",
+  "scripts",
+  "package.json",
+  "setup.cmd",
+  "setup.sh",
+  "README.md",
+  "LICENSE",
+]);
 
 let cachedApiReleases = null;
+const verifiedUpdateTargets = new Map();
 let updateInProgress = false;
 const PROGRESS_THROTTLE_MS = 60;
 
@@ -96,6 +110,16 @@ function pickReleaseZipUrl(release) {
   return releaseZip?.browser_download_url || release?.zipball_url || null;
 }
 
+function pickReleaseSumsUrl(release) {
+  const assets = Array.isArray(release?.assets) ? release.assets : [];
+  const sumsAsset = assets.find((asset) =>
+    typeof asset?.name === "string"
+    && asset.name.toUpperCase() === "SHA256SUMS.TXT"
+    && typeof asset.browser_download_url === "string"
+  );
+  return sumsAsset?.browser_download_url || null;
+}
+
 function pickTargetRelease(published, channel) {
   if (published.length === 0) return null;
   const candidates = channel === UPDATE_CHANNELS.BETA
@@ -115,7 +139,7 @@ function normalizeHeaders(rawHeaders) {
   return out;
 }
 
-function validateUrl(url) {
+function validateUrl(url, { allowRedirectAsset = false } = {}) {
   let parsed;
   try {
     parsed = new URL(url);
@@ -125,10 +149,25 @@ function validateUrl(url) {
   if (parsed.protocol !== "https:") {
     throw new Error("仅支持 HTTPS 下载");
   }
-  if (!ALLOWED_HOSTS.has(parsed.hostname)) {
-    throw new Error(`不允许的下载源: ${parsed.hostname}`);
+  const host = parsed.hostname.toLowerCase();
+  const pathname = parsed.pathname.toLowerCase();
+
+  if (host === "github.com" || host === "codeload.github.com") {
+    if (!pathname.startsWith(REPO_PATH_PREFIX)) {
+      throw new Error(`不允许的更新仓库路径: ${parsed.pathname}`);
+    }
+    return parsed;
   }
-  return parsed;
+  if (host === "api.github.com") {
+    if (!pathname.startsWith(API_REPO_PATH_PREFIX)) {
+      throw new Error(`不允许的 API 路径: ${parsed.pathname}`);
+    }
+    return parsed;
+  }
+  if (allowRedirectAsset && REDIRECT_ASSET_HOSTS.has(host)) {
+    return parsed;
+  }
+  throw new Error(`不允许的下载源: ${parsed.hostname}`);
 }
 
 function getElectronNet() {
@@ -199,7 +238,7 @@ function downloadViaElectronNet(url, dest, emitProgress) {
         return;
       }
       try {
-        validateUrl(redirectUrl);
+        validateUrl(redirectUrl, { allowRedirectAsset: true });
         req.followRedirect();
       } catch (err) {
         req.abort();
@@ -262,7 +301,7 @@ function downloadViaNode(url, dest, emitProgress, redirects = 0) {
   if (redirects > MAX_REDIRECTS) {
     return Promise.reject(new Error("重定向次数过多"));
   }
-  const parsed = validateUrl(url);
+  const parsed = validateUrl(url, { allowRedirectAsset: redirects > 0 });
   return new Promise((resolve, reject) => {
     let settled = false;
     let receivedBytes = 0;
@@ -385,7 +424,7 @@ function fetchTextViaElectronNet(url, headers = {}) {
         return;
       }
       try {
-        validateUrl(redirectUrl);
+        validateUrl(redirectUrl, { allowRedirectAsset: true });
         req.followRedirect();
       } catch (err) {
         req.abort();
@@ -424,7 +463,7 @@ function fetchTextViaNode(url, headers = {}, redirects = 0) {
   if (redirects > MAX_REDIRECTS) {
     return Promise.reject(new Error("重定向次数过多"));
   }
-  const parsed = validateUrl(url);
+  const parsed = validateUrl(url, { allowRedirectAsset: redirects > 0 });
   return new Promise((resolve, reject) => {
     let settled = false;
     let receivedBytes = 0;
@@ -520,6 +559,62 @@ function pickReleaseZipFromHtml(html) {
     || null;
 }
 
+function pickReleaseSumsFromHtml(html) {
+  const pattern = /href="([^"]*\/releases\/download\/[^"]*SHA256SUMS\.txt)"/i;
+  const match = html.match(pattern);
+  if (!match) return null;
+  const href = match[1];
+  return href.startsWith("http") ? href : `https://github.com${href}`;
+}
+
+function parseSha256Sums(content, targetFileName) {
+  const expectedName = String(targetFileName || "").toLowerCase();
+  for (const rawLine of String(content || "").split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith("#")) continue;
+    const match = line.match(/^([a-fA-F0-9]{64})\s+\*?(.+)$/);
+    if (!match) continue;
+    const digest = match[1].toLowerCase();
+    const name = path.posix.basename(match[2].trim().replace(/\\/g, "/")).toLowerCase();
+    if (name === expectedName) {
+      return digest;
+    }
+  }
+  return null;
+}
+
+function sha256File(filePath) {
+  return crypto.createHash("sha256").update(fs.readFileSync(filePath)).digest("hex");
+}
+
+function verifyDigestEqual(actualHex, expectedHex) {
+  if (typeof actualHex !== "string" || typeof expectedHex !== "string") return false;
+  const a = Buffer.from(actualHex.toLowerCase(), "utf8");
+  const b = Buffer.from(expectedHex.toLowerCase(), "utf8");
+  return a.length === 64 && a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
+async function verifyDownloadedZipChecksum(zipUrl, sumsUrl, zipPath) {
+  if (!sumsUrl) {
+    throw new Error("该版本缺少 SHA256SUMS.txt 校验文件，拒绝安装未经校验的更新包");
+  }
+  validateUrl(sumsUrl);
+  const res = await fetchText(sumsUrl, { Accept: "text/plain" });
+  if (res.statusCode !== 200) {
+    throw new Error(`获取 SHA256SUMS.txt 失败: HTTP ${res.statusCode}`);
+  }
+  const fileName = path.posix.basename(new URL(zipUrl).pathname);
+  const expectedDigest = parseSha256Sums(res.body, fileName);
+  if (!expectedDigest) {
+    throw new Error(`SHA256SUMS.txt 中未找到 ${fileName} 的校验记录`);
+  }
+  const actualDigest = sha256File(zipPath);
+  if (!verifyDigestEqual(actualDigest, expectedDigest)) {
+    throw new Error("更新包 SHA-256 校验失败，文件可能已损坏或被篡改");
+  }
+  return actualDigest;
+}
+
 async function fetchReleasesFromApi() {
   const headers = { Accept: "application/vnd.github+json" };
   if (cachedApiReleases?.etag) {
@@ -543,6 +638,7 @@ async function fetchReleasesFromApi() {
         body: release.body || "",
         html_url: release.html_url || null,
         zipUrl: pickReleaseZipUrl(release),
+        sumsUrl: pickReleaseSumsUrl(release),
       }));
     cachedApiReleases = { etag: res.headers.etag || null, releases };
     return { ok: true, releases };
@@ -558,13 +654,16 @@ async function fetchReleasesFromAtom() {
   return parseReleasesAtom(res.body);
 }
 
-async function fetchReleaseZipFromAssetsPage(tagName) {
+async function fetchReleaseAssetsFromHtml(tagName) {
   const url = `https://github.com/${GITHUB_REPO}/releases/expanded_assets/${encodeURIComponent(tagName)}`;
   const res = await fetchText(url, { Accept: "text/html" });
   if (res.statusCode !== 200) {
     throw new Error(`获取更新包地址失败: HTTP ${res.statusCode}`);
   }
-  return pickReleaseZipFromHtml(res.body);
+  return {
+    zipUrl: pickReleaseZipFromHtml(res.body),
+    sumsUrl: pickReleaseSumsFromHtml(res.body),
+  };
 }
 
 async function checkBiliLoaderUpdate({ channel } = {}) {
@@ -598,8 +697,20 @@ async function checkBiliLoaderUpdate({ channel } = {}) {
 
   const hasNewer = compareVersions(current, target.tag_name) > 0;
   let zipUrl = target.zipUrl;
-  if (hasNewer && !zipUrl) {
-    zipUrl = await fetchReleaseZipFromAssetsPage(target.tag_name);
+  let sumsUrl = target.sumsUrl || null;
+  if (hasNewer && (!zipUrl || !sumsUrl)) {
+    const htmlAssets = await fetchReleaseAssetsFromHtml(target.tag_name);
+    zipUrl = zipUrl || htmlAssets.zipUrl;
+    sumsUrl = sumsUrl || htmlAssets.sumsUrl;
+  }
+  if (hasNewer && zipUrl) {
+    validateUrl(zipUrl);
+    if (sumsUrl) validateUrl(sumsUrl);
+    verifiedUpdateTargets.set(zipUrl, {
+      tagName: target.tag_name,
+      zipUrl,
+      sumsUrl,
+    });
   }
 
   return {
@@ -615,49 +726,70 @@ async function checkBiliLoaderUpdate({ channel } = {}) {
 }
 
 function extractZip(zipPath, destDir) {
-  if (process.platform === "win32") {
-    const systemTar = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "tar.exe");
-    if (fs.existsSync(systemTar)) {
-      execFileSync(systemTar, ["-xf", zipPath, "-C", destDir], {
-        timeout: 60000,
-        windowsHide: true,
-      });
-      return;
-    }
-    const powershell = path.join(
-      process.env.SystemRoot || "C:\\Windows",
-      "System32",
-      "WindowsPowerShell",
-      "v1.0",
-      "powershell.exe"
-    );
-    execFileSync(powershell, [
-      "-NoProfile",
-      "-NonInteractive",
-      "-Command",
-      "Add-Type -AssemblyName System.IO.Compression.FileSystem; [System.IO.Compression.ZipFile]::ExtractToDirectory($env:BILILOADER_ZIP_SRC, $env:BILILOADER_ZIP_DEST)",
-    ], {
-      env: { ...process.env, BILILOADER_ZIP_SRC: zipPath, BILILOADER_ZIP_DEST: destDir },
-      timeout: 60000,
-      windowsHide: true,
-    });
-  } else {
-    execFileSync("unzip", ["-o", zipPath, "-d", destDir], { timeout: 60000 });
-  }
+  extractZipSafely(zipPath, destDir, {
+    maxEntries: 5000,
+    maxTotalBytes: MAX_EXTRACTED_BYTES,
+  });
 }
 
 function validateExtractedTree(rootDir, currentDir = rootDir) {
-  const resolvedRoot = path.resolve(rootDir);
+  validateDirectoryTree(rootDir, currentDir);
+}
+
+function collectFileHashes(rootDir, currentDir = rootDir, result = Object.create(null)) {
   for (const entry of fs.readdirSync(currentDir, { withFileTypes: true })) {
-    const entryPath = path.resolve(currentDir, entry.name);
-    if (!entryPath.startsWith(resolvedRoot + path.sep)) {
-      throw new Error(`解压文件路径不合法: ${entryPath}`);
+    if (entry.name === PENDING_MANIFEST_FILE) continue;
+    const fullPath = path.join(currentDir, entry.name);
+    const stat = fs.lstatSync(fullPath);
+    if (stat.isSymbolicLink()) {
+      throw new Error(`不允许的符号链接: ${fullPath}`);
     }
-    if (entry.isSymbolicLink()) {
-      throw new Error(`不允许的符号链接: ${entryPath}`);
+    if (stat.isDirectory()) {
+      collectFileHashes(rootDir, fullPath, result);
+    } else if (stat.isFile()) {
+      const rel = path.relative(rootDir, fullPath).replace(/\\/g, "/");
+      result[rel] = sha256File(fullPath);
     }
-    if (entry.isDirectory()) validateExtractedTree(rootDir, entryPath);
   }
+  return result;
+}
+
+function writePendingManifest(pendingDir, { tagName, zipSha256 }) {
+  const files = collectFileHashes(pendingDir);
+  const manifest = {
+    version: tagName || null,
+    zipSha256: zipSha256 || null,
+    createdAt: new Date().toISOString(),
+    files,
+  };
+  fs.writeFileSync(
+    path.join(pendingDir, PENDING_MANIFEST_FILE),
+    JSON.stringify(manifest, null, 2),
+    "utf8"
+  );
+}
+
+function verifyPendingManifest(pendingDir) {
+  const manifestPath = path.join(pendingDir, PENDING_MANIFEST_FILE);
+  if (!fs.existsSync(manifestPath) || fs.lstatSync(manifestPath).isSymbolicLink()) {
+    throw new Error("待应用更新缺少完整性清单，已拒绝应用");
+  }
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+  if (!manifest || typeof manifest !== "object" || !manifest.files || typeof manifest.files !== "object") {
+    throw new Error("待应用更新完整性清单格式无效");
+  }
+  const actualFiles = collectFileHashes(pendingDir);
+  const expectedKeys = Object.keys(manifest.files);
+  const actualKeys = Object.keys(actualFiles);
+  if (expectedKeys.length === 0 || expectedKeys.length !== actualKeys.length) {
+    throw new Error("待应用更新文件集合与清单不一致");
+  }
+  for (const rel of expectedKeys) {
+    if (!Object.hasOwn(actualFiles, rel) || !verifyDigestEqual(actualFiles[rel], manifest.files[rel])) {
+      throw new Error(`待应用更新文件校验失败: ${rel}`);
+    }
+  }
+  return manifest;
 }
 
 function locateUpdateRoot(extractDir) {
@@ -681,7 +813,7 @@ function syncDirectoryPreserving(srcDir, destDir) {
   fs.mkdirSync(destDir, { recursive: true });
   const srcEntries = new Map(
     fs.readdirSync(srcDir, { withFileTypes: true })
-      .filter((entry) => !PRESERVE_NAMES.has(entry.name))
+      .filter((entry) => !PRESERVE_NAMES.has(entry.name) && entry.name !== PENDING_MANIFEST_FILE)
       .map((entry) => [entry.name, entry])
   );
 
@@ -695,13 +827,17 @@ function syncDirectoryPreserving(srcDir, destDir) {
   for (const [name, entry] of srcEntries) {
     const srcPath = path.join(srcDir, name);
     const destPath = path.join(destDir, name);
-    if (entry.isDirectory()) {
-      if (fs.existsSync(destPath) && !fs.statSync(destPath).isDirectory()) {
+    const srcStat = fs.lstatSync(srcPath);
+    if (srcStat.isSymbolicLink()) {
+      throw new Error(`不允许同步符号链接: ${srcPath}`);
+    }
+    if (srcStat.isDirectory()) {
+      if (fs.existsSync(destPath) && !fs.lstatSync(destPath).isDirectory()) {
         fs.rmSync(destPath, { force: true });
       }
       syncDirectoryPreserving(srcPath, destPath);
     } else {
-      if (fs.existsSync(destPath) && fs.statSync(destPath).isDirectory()) {
+      if (fs.existsSync(destPath) && fs.lstatSync(destPath).isDirectory()) {
         fs.rmSync(destPath, { recursive: true, force: true });
       }
       fs.cpSync(srcPath, destPath);
@@ -714,6 +850,10 @@ function syncDirectoryPreserving(srcDir, destDir) {
  */
 async function updateBiliLoader(zipUrl, onProgress = null) {
   validateUrl(zipUrl);
+  const verifiedTarget = verifiedUpdateTargets.get(zipUrl);
+  if (!verifiedTarget) {
+    throw new Error("请先检查更新后再下载官方更新包");
+  }
   if (updateInProgress) {
     throw new Error("更新正在下载中，请稍候");
   }
@@ -728,6 +868,9 @@ async function updateBiliLoader(zipUrl, onProgress = null) {
     log.info("[BiliLoader] 下载更新:", zipUrl);
     emitProgress({ phase: "downloading", receivedBytes: 0, totalBytes: 0, percent: null }, true);
     const stats = await download(zipUrl, zipPath, emitProgress);
+
+    log.info("[BiliLoader] 校验更新包完整性");
+    const zipSha256 = await verifyDownloadedZipChecksum(zipUrl, verifiedTarget.sumsUrl, zipPath);
 
     log.info("[BiliLoader] 解压更新");
     emitProgress({
@@ -747,6 +890,8 @@ async function updateBiliLoader(zipUrl, onProgress = null) {
     const stagingPending = `${pendingDir}.staging`;
     fs.rmSync(stagingPending, { recursive: true, force: true });
     fs.cpSync(sourceDir, stagingPending, { recursive: true });
+    validateExtractedTree(stagingPending);
+    writePendingManifest(stagingPending, { tagName: verifiedTarget.tagName, zipSha256 });
     fs.rmSync(pendingDir, { recursive: true, force: true });
     fs.renameSync(stagingPending, pendingDir);
 
@@ -776,31 +921,45 @@ function applyPendingUpdate(profilePath, homePath) {
 
   try {
     const resolvedHome = path.resolve(homePath);
+    if (fs.lstatSync(pendingDir).isSymbolicLink()) {
+      throw new Error("待应用更新目录不能是符号链接");
+    }
+    validateExtractedTree(pendingDir);
+    verifyPendingManifest(pendingDir);
 
     for (const entry of fs.readdirSync(pendingDir, { withFileTypes: true })) {
-      if (PRESERVE_NAMES.has(entry.name)) continue;
+      if (PRESERVE_NAMES.has(entry.name) || entry.name === PENDING_MANIFEST_FILE) continue;
+      if (!ALLOWED_UPDATE_TOP_ENTRIES.has(entry.name)) continue;
       const src = path.join(pendingDir, entry.name);
       const dest = path.resolve(resolvedHome, entry.name);
-      if (!dest.startsWith(resolvedHome + path.sep)) continue;
+      if (!isPathWithin(dest, resolvedHome) || dest === resolvedHome) continue;
+      const srcStat = fs.lstatSync(src);
+      if (srcStat.isSymbolicLink()) {
+        throw new Error(`不允许同步符号链接: ${src}`);
+      }
 
-      if (entry.name === "packages" && entry.isDirectory()) {
+      if (entry.name === "packages" && srcStat.isDirectory()) {
         // 仅同步更新包内包含的子包，避免误删开发环境的同级子包（如 packages/mcp）
         fs.mkdirSync(dest, { recursive: true });
         for (const sub of fs.readdirSync(src, { withFileTypes: true })) {
           if (PRESERVE_NAMES.has(sub.name)) continue;
           const subSrc = path.join(src, sub.name);
           const subDest = path.resolve(dest, sub.name);
-          if (!subDest.startsWith(dest + path.sep)) continue;
-          if (sub.isDirectory()) {
+          if (!isPathWithin(subDest, dest) || subDest === dest) continue;
+          const subStat = fs.lstatSync(subSrc);
+          if (subStat.isSymbolicLink()) {
+            throw new Error(`不允许同步符号链接: ${subSrc}`);
+          }
+          if (subStat.isDirectory()) {
             syncDirectoryPreserving(subSrc, subDest);
           } else {
             fs.cpSync(subSrc, subDest);
           }
         }
-      } else if (entry.isDirectory()) {
+      } else if (srcStat.isDirectory()) {
         syncDirectoryPreserving(src, dest);
       } else {
-        if (fs.existsSync(dest) && fs.statSync(dest).isDirectory()) {
+        if (fs.existsSync(dest) && fs.lstatSync(dest).isDirectory()) {
           fs.rmSync(dest, { recursive: true, force: true });
         }
         fs.cpSync(src, dest);
@@ -812,6 +971,11 @@ function applyPendingUpdate(profilePath, homePath) {
     return true;
   } catch (e) {
     console.error("[BiliLoader] 应用更新失败:", e.message);
+    try {
+      if (!fs.lstatSync(pendingDir).isSymbolicLink()) {
+        fs.rmSync(pendingDir, { recursive: true, force: true });
+      }
+    } catch {}
     return false;
   }
 }
@@ -825,5 +989,9 @@ module.exports = {
   locateUpdateRoot,
   parseReleasesAtom,
   pickReleaseZipFromHtml,
+  pickReleaseSumsFromHtml,
+  parseSha256Sums,
+  writePendingManifest,
+  verifyPendingManifest,
   compareVersions,
 };
