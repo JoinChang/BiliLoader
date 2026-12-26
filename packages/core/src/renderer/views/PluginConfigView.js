@@ -1,5 +1,5 @@
 import {
-  BaseComponent, Checkbox, ConfirmDialog, Margin, Tabs, Title
+  BaseComponent, Button, Checkbox, ConfirmDialog, Margin, Tabs, Title, Toast
 } from "../components/index.js";
 import { ConfigManager } from "../utils/config.js";
 import { createAboutSection } from "./AboutSection.js";
@@ -84,7 +84,12 @@ export class PluginConfigView {
 
   static async createInstance(signal, management, onPluginsStopped) {
     const config = new ConfigManager(management.config);
-    await config.load();
+    let configError;
+    try {
+      await config.load();
+    } catch (error) {
+      configError = error;
+    }
     if (signal.aborted) {
       config.dispose();
       return null;
@@ -123,8 +128,22 @@ export class PluginConfigView {
     view.injectStyle();
     view.initializeSettingsWrapper(original);
     view.initializeCatalog(original);
-    view.renderTabs(header, original);
+    view.renderTabs(header, original, !configError);
     view.renderSettingsWrapper();
+    if (configError) {
+      view.createSettingsItem({
+        name: "BiliLoader 配置读取失败",
+        children: [
+          Vue.h("p", { class: "b_text text2 mt_md" }, configError.message),
+          Vue.h("p", { class: "b_text text2 mt_md" }, "请检查配置目录中的 config.json，修复后重启客户端。"),
+          new Button({
+            text: "打开配置目录",
+            onClick: () => management.openProfileFolder().catch(error => Toast.show({ content: error.message })),
+          }),
+        ],
+      });
+      return null;
+    }
     view._renderPluginSettings();
     view._pluginsView = mountPluginsView(view.plugins_wrapper, { config, management });
     const unsubscribe = onPluginsStopped(() => view._pluginsView.refreshPlugins());
@@ -142,7 +161,7 @@ export class PluginConfigView {
     document.head.appendChild(style);
   }
 
-  renderTabs(header, original) {
+  renderTabs(header, original, showPlugins) {
     const scroller = original.parentElement;
     const scrollPositions = { Settings: 0, BiliLoader: 0, Plugins: 0 };
     let active = "Settings";
@@ -151,7 +170,7 @@ export class PluginConfigView {
       tabs: [
         { label: "设置", value: "Settings" },
         { label: "BiliLoader", value: "BiliLoader" },
-        { label: "插件", value: "Plugins" },
+        ...(showPlugins ? [{ label: "插件", value: "Plugins" }] : []),
       ],
       onTabChange: (tab) => {
         scrollPositions[active] = scroller.scrollTop;

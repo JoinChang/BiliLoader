@@ -96,8 +96,19 @@ function readStoredConfig(file) {
 }
 
 function effectiveConfig(pluginId, stored) {
-  const base = pluginId ? BiliLoader.plugins[pluginId].defaults : getGlobalDefaults();
-  return { ...base, ...stored };
+  if (pluginId) return { ...BiliLoader.plugins[pluginId].defaults, ...stored };
+  const config = { ...getGlobalDefaults(), ...stored };
+  for (const key of ["enabled", "blockAppUpdate", "enableMcpServer"]) {
+    if (typeof config[key] !== "boolean") throw new Error(`${key} 必须是布尔值`);
+  }
+  // 主进程调试服务使用 CDP 端口的下一个端口。
+  if (!Number.isInteger(config.mcpDebugPort) || config.mcpDebugPort < 1 || config.mcpDebugPort > 65534) {
+    throw new Error("mcpDebugPort 必须是 1 至 65534 的整数");
+  }
+  if (!Array.isArray(config.disabledPlugins) || config.disabledPlugins.some(id => typeof id !== "string")) {
+    throw new Error("disabledPlugins 必须是插件 ID 数组");
+  }
+  return config;
 }
 
 function readConfig(pluginId = "", strict = false) {
@@ -107,6 +118,8 @@ function readConfig(pluginId = "", strict = false) {
   } catch (error) {
     if (strict) throw error;
     log.error(`[BiliLoader] 读取配置失败: ${file}`, error);
+    // 文件缺失已在 readStoredConfig 中处理。读取失败时无法确定用户禁用了哪些插件。
+    if (!pluginId) return { ...getGlobalDefaults(), enabled: false };
     return effectiveConfig(pluginId, {});
   }
 }
@@ -118,6 +131,7 @@ function patchConfig(pluginId, changes) {
   }
   const file = getConfigPath(pluginId);
   const config = { ...readStoredConfig(file), ...changes };
+  const saved = effectiveConfig(pluginId, config);
   const temp = file + "." + randomUUID() + ".tmp";
   try {
     fs.writeFileSync(temp, JSON.stringify(config, null, 4), { flag: "wx" });
@@ -126,7 +140,6 @@ function patchConfig(pluginId, changes) {
     if (error.code !== "EEXIST") fs.rmSync(temp, { force: true });
     throw error;
   }
-  const saved = effectiveConfig(pluginId, config);
   broadcastConfig(pluginId, saved);
   if (pluginId) {
     for (const listener of listeners.get(pluginId) || []) {

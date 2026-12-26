@@ -21,31 +21,21 @@ if (fs.existsSync(path.join(profilePath, "pending-update"))) {
 
 const { log } = require("./logger.js");
 
-// 读取配置（仅读一次）
-let globalConfig = {};
-try {
-  const configPath = path.join(profilePath, "config.json");
-  if (fs.existsSync(configPath)) {
-    globalConfig = JSON.parse(fs.readFileSync(configPath, "utf-8")) ?? {};
-  }
-} catch {}
+log("初始化中...");
+const { startupConfig } = require("./init/main.js");
 
 // MCP 调试端口
-if (globalConfig.enableMcpServer) {
+if (startupConfig.enableMcpServer) {
   const { app } = require("electron");
-  app.commandLine.appendSwitch("remote-debugging-port", String(globalConfig.mcpDebugPort || 9222));
-  log(`MCP 调试端口已开启: ${globalConfig.mcpDebugPort || 9222}`);
+  app.commandLine.appendSwitch("remote-debugging-port", String(startupConfig.mcpDebugPort));
+  log(`MCP 调试端口已开启: ${startupConfig.mcpDebugPort}`);
 }
-
-// 初始化目录和 IPC
-log("初始化中...");
-require("./init/main.js");
 
 // 加载插件
 const { loadPluginsIfEnabled } = require("./plugin_loader/manifest.js");
 try {
   require("./plugin_loader/manager.js").applyPendingChanges();
-  loadPluginsIfEnabled();
+  loadPluginsIfEnabled(startupConfig);
 } catch (error) {
   log("插件加载中断，继续启动客户端:", error.message);
 }
@@ -54,10 +44,10 @@ try {
 require("./hooks/window.js");
 
 // 主进程调试服务
-if (globalConfig.enableMcpServer) {
+if (startupConfig.enableMcpServer) {
   try {
     const { app } = require("electron");
-    const debugPort = Number(globalConfig.mcpDebugPort || 9222) + 1;
+    const debugPort = startupConfig.mcpDebugPort + 1;
     const expectedHost = `127.0.0.1:${debugPort}`;
     const debugToken = crypto.randomBytes(32).toString("hex");
     const expectedAuth = Buffer.from(`Bearer ${debugToken}`, "utf8");
@@ -172,4 +162,4 @@ if (globalConfig.enableMcpServer) {
 
 // 打开主程序
 log("正在启动客户端...");
-require("./hooks/clientVersion.js").startClient(globalConfig.blockAppUpdate);
+require("./hooks/clientVersion.js").startClient(startupConfig.blockAppUpdate);

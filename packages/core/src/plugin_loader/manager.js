@@ -941,9 +941,7 @@ async function installPluginZipFile(zipPath, sourceMeta, task, expectedVersion) 
 }
 
 function updateDisabledPlugins(updater) {
-  const globalConfig = readConfig();
-  const current = Array.isArray(globalConfig.disabledPlugins) ? globalConfig.disabledPlugins : [];
-  const nextDisabled = updater(new Set(current));
+  const nextDisabled = updater(new Set(readConfig("", true).disabledPlugins));
   patchConfig("", { disabledPlugins: Array.from(nextDisabled) });
 }
 
@@ -987,9 +985,8 @@ function getUpdatableSourceInfo(plugin) {
 }
 
 function listPlugins() {
-  const globalConfig = readConfig();
-  const globalEnabled = Boolean(globalConfig?.enabled);
-  const disabledSet = new Set(Array.isArray(globalConfig?.disabledPlugins) ? globalConfig.disabledPlugins : []);
+  const { enabled: globalEnabled, disabledPlugins } = readConfig("", true);
+  const disabledSet = new Set(disabledPlugins);
   const scanned = scanAllPlugins();
   const { errors } = resolveDependencies(scanned, disabledSet);
   const loadedPlugins = BiliLoader.plugins || {};

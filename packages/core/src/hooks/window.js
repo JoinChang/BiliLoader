@@ -1,5 +1,5 @@
 const BiliLoader = require("../init/runtime.js");
-const { readConfig } = require("../init/config.js");
+const { startupConfig } = require("../init/main.js");
 const { Module } = require("module");
 const path = require("path");
 const { BrowserWindow: NativeBrowserWindow } = require("electron");
@@ -10,9 +10,9 @@ const { observeBiliApp } = require("./biliApp.js");
 
 const loader = new PluginMainLoader();
 loader.initialize();
-observeBiliApp(app => loader.onBiliAppReady(app));
+observeBiliApp(startupConfig.blockAppUpdate, app => loader.onBiliAppReady(app));
 
-const debug = readConfig().enableMcpServer === true;
+const debug = startupConfig.enableMcpServer;
 const needsSubframes = BiliLoader.pluginOrder.some(BiliLoader.canInjectWebScripts);
 
 // Electron 22 按 constructor.name 筛选窗口，所有模块也需要共用同一个构造函数。

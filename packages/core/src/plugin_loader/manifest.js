@@ -299,16 +299,14 @@ ipcMain.on("BiliLoader.getPageScripts", event => {
 });
 
 // 启动插件加载流程
-function loadPluginsIfEnabled() {
-  const globalConfig = readConfig();
-
-  if (!globalConfig?.enabled) {
+function loadPluginsIfEnabled(globalConfig = readConfig()) {
+  if (!globalConfig.enabled) {
     log("插件功能未启用");
     return;
   }
 
   log("开始加载插件...");
-  const disabledSet = new Set(Array.isArray(globalConfig.disabledPlugins) ? globalConfig.disabledPlugins : []);
+  const disabledSet = new Set(globalConfig.disabledPlugins);
   const scanned = scanAllPlugins(false);
   const { order, errors } = resolveDependencies(scanned, disabledSet);
   for (const [id, error] of errors) log("跳过异常插件:", id, error);

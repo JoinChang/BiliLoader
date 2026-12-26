@@ -77,6 +77,7 @@ beforeEach(t => {
   BiliLoader.pluginErrors = Object.create(null);
   BiliLoader.pendingErrors = Object.create(null);
   BiliLoader.path.plugins = fs.mkdtempSync(path.join(root, "plugins-"));
+  fs.rmSync(BiliLoader.path.config, { force: true });
 });
 
 function fixture(dir, id, version, files = {}) {
@@ -254,6 +255,30 @@ test("管理操作仅限主界面，播放窗口和子帧不能读写框架配�
   index.event.senderFrame = { ...index.event.senderFrame };
   assert.equal(index.ipc.sendSync("BiliLoader.bootstrap"), null);
   await assert.rejects(index.runtime.management.listPlugins(), /非受信任/);
+});
+
+test("全局配置缺失按默认值启动，损坏时暂停插件和调试并保留原文件", async () => {
+  const file = BiliLoader.path.config;
+  const { management } = clientFrame("index.html").runtime;
+  assert.equal(readConfig().enabled, true);
+  await assert.rejects(management.config.patch({ enableMcpServer: "false" }), /布尔值/);
+  await assert.rejects(management.config.patch({ mcpDebugPort: 65535 }), /mcpDebugPort/);
+  assert.equal(fs.existsSync(file), false);
+  fixture(path.join(BiliLoader.path.plugins, "demo"), "demo", "1.0.0");
+  for (const raw of ["{", '{"enableMcpServer":"false"}', '{"disabledPlugins":false}']) {
+    fs.writeFileSync(file, raw);
+    const startup = readConfig();
+    loadPluginsIfEnabled(startup);
+    assert.deepEqual(BiliLoader.pluginOrder, []);
+    assert.equal(startup.enableMcpServer, false);
+    await assert.rejects(management.config.read());
+    await assert.rejects(management.config.patch({ enabled: true }));
+    assert.equal(fs.readFileSync(file, "utf8"), raw);
+  }
+  fs.writeFileSync(file, '{"enableMcpServer":true,"disabledPlugins":["demo"]}');
+  assert.equal(readConfig().enableMcpServer, true);
+  loadPluginsIfEnabled();
+  assert.deepEqual(BiliLoader.pluginOrder, []);
 });
 
 test("插件配置与 IPC 绑定到自身，停止后拒绝旧引用并解除订阅", async t => {

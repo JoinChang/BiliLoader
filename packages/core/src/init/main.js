@@ -34,6 +34,8 @@ ensureDirectories([
   BiliLoader.path.plugins,
 ]);
 
+exports.startupConfig = readConfig();
+
 const { ipcMain } = electron;
 
 ipcMain.on("BiliLoader.bootstrap", event => {
