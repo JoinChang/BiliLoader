@@ -64,7 +64,9 @@ module.exports = ({ plugins, pluginBindings, onPluginsStopped, management }, inj
     }
     if (signal.aborted) return "插件已停止";
     if (preload) {
-      const response = await fetch(`bililoader:///${preload}`, { signal });
+      // 让隔离环境中的相对 import() 以插件入口为基准。
+      const url = "bililoader:///" + preload.replaceAll("\\", "/");
+      const response = await fetch(url, { signal });
       if (!response.ok) throw new Error("加载插件 preload 失败: HTTP " + response.status);
       const code = await response.text();
       if (signal.aborted) return "插件已停止";
@@ -75,7 +77,7 @@ module.exports = ({ plugins, pluginBindings, onPluginsStopped, management }, inj
           "use strict";
           ${code}
         })({ ...bridge, signal: controller.signal });
-      })`);
+      })`, url);
       if (!signal.aborted) await run(preloadContext(plugin, bindings, signal));
     }
     if (!signal.aborted && manifest.injects?.pageScripts?.length) {

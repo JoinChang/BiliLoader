@@ -78,6 +78,8 @@
     }
   });
   observer.observe(document, { childList: true, subtree: true });
-  ctx.config.onChange(apply);
+  ctx.config.onChange(key => {
+    if (key === "hide-sidebar-pages" || key === "hide-sidebar-buttons" || key === "hide-home-tabs") apply();
+  });
   apply();
 })();

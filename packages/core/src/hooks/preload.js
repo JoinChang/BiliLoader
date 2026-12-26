@@ -11,8 +11,8 @@ const isBilibiliWebFrame = location.protocol === "https:" && (
 if (!isTrustedClientFrame && !isBilibiliWebFrame) return;
 
 // 跨上下文传递函数，由 Electron 代理调用。只把各入口所需的能力传给它。
-async function loadFunction(world, code) {
-  const run = await webFrame.executeJavaScriptInIsolatedWorld(world, [{ code }]);
+async function loadFunction(world, code, url = "") {
+  const run = await webFrame.executeJavaScriptInIsolatedWorld(world, [{ code, url }]);
   if (typeof run !== "function") throw new Error("脚本入口加载失败");
   return run;
 }

@@ -23,10 +23,11 @@ function addFilterItem(config, key, value) {
 const BLOCKED_CLASS = 'bl-filter-blocked';
 
 function injectStyles() {
-  if (document.getElementById('bl-filter-menu-style')) return;
   const style = document.createElement('style');
   style.id = 'bl-filter-menu-style';
   style.textContent = `
+    .more_dropdown--dropdown.bl-filter-host { width: auto; white-space: nowrap; }
+    .bl-filter-host > .more_dropdown--dropdown--item { padding-right: 27px; }
     .${SUBMENU_CLASS} {
       display: none;
       position: absolute;
@@ -50,6 +51,7 @@ function injectStyles() {
       line-height: 40px;
     }
     .${BLOCKED_CLASS} { border-radius: 8px; overflow: hidden; width: 100%; }
+    .${BLOCKED_CLASS} + .bili-video-card { display: none; }
     .${BLOCKED_CLASS}--img { padding-top: 56.25%; }
     .${BLOCKED_CLASS}--blur { background: rgba(0, 0, 0, 0.4); backdrop-filter: blur(20px); }
     .${BLOCKED_CLASS}--left { max-width: 60%; padding: 0 10px; }
@@ -60,6 +62,7 @@ function injectStyles() {
     .${BLOCKED_CLASS}--right .undo-btn svg { width: 16px; height: 16px; }
   `;
   document.head.appendChild(style);
+  return style;
 }
 
 const BLOCK_DESC = {
@@ -71,8 +74,6 @@ const BLOCK_DESC = {
 function showBlockedOverlay(dropdown, value, key) {
   const card = dropdown.closest('.bili-video-card');
   if (!card) return null;
-
-  const videoItem = card.closest('.app_home--video-item');
   const coverImg = card.querySelector('.bili-video-card__cover img[src*="hdslb.com"]')?.src || '';
   const title = BLOCK_DESC[key] || '已屏蔽';
 
@@ -80,12 +81,12 @@ function showBlockedOverlay(dropdown, value, key) {
   blocked.className = `${BLOCKED_CLASS} w_100 p_relative`;
   blocked.innerHTML = `
     <div class="${BLOCKED_CLASS}--img">
-      <img class="p_cover p_absolute" style="width:100%;height:100%;object-fit:cover;" src="${coverImg}" alt="">
+      <img class="p_cover p_absolute" style="width:100%;height:100%;object-fit:cover;" alt="">
       <div class="${BLOCKED_CLASS}--blur p_cover w_100 h_100 flex_center text_white">
         <div class="${BLOCKED_CLASS}--left text_center">
           <img src="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAEkAAABICAMAAACN8ShLAAAABGdBTUEAALGPC/xhBQAAAAFzUkdCAK7OHOkAAAA5UExURUxpcf///////////////////////////////////////////////////////////////////////9URaEsAAAASdFJOUwCfQDC/EHAg3+9ggK/QUH+Qj54khLwAAAH/SURBVHjarZjbloYgCEbxLB6qn/d/2GlmnItJxUr3Za2+AIElAIsKR8qeTjBrYaWBNxibkK7oQ8FDpKYOPrgn5njiEHe1QtGZ1XKabuADjLBI99C8WUbTbfzGeebpCTv0UEjP2HmheakiNC9VYjQvZTy9ozpBQS9Bd0lIeo3+HySk99jKtxX+bVSY9s/THBIKgWiRUZpojVGOpjk6BydsJgaMVTtE04x3AoBIXbwD2JruSbqQ2C6cTOsbAScHXQlMb4hwoqp32Dm5/UcqUwUGOAlIFQoAqMHHQCtYXsHJ3ik+2Qtr3SHy90OTqIXoJrhXVUCEYVprZs7bXmvbcc0emYYSryVp2G7fLTosqVDF7ugrMWGS2HhoHyll1/7GFkM5pbq0zYeYnGWUqj9n5rKTqKL1MFWZVOXs1lISTSVLXXBrvm5m5mf7EEfSzcwMtAQNoGgJAsDQEmzpdPOoUkjTeDiRNALznTCd4EAnmvHgsAGM3POnzjfSj5zj3fPh3mAkBjcMLDpGjrQc8EaFX50d/6Ywh4xJnFGy6JwULc+YxBmlXdH505IDk27nueejNH+Ljqtu9h7+kxZNG/MT0Hyo4qpJMa4aOuOqQTiumvLj7CqkgBJYIj3dhkx6iHbR1ugwSzZQeDi4z5aoQ44GnuFCa+MXJbxCbYcuW0g/2kJ+Ae9XCxlBoYrBAAAAAElFTkSuQmCC" alt="">
           <p class="mt_sm">${title}</p>
-          <p class="${BLOCKED_CLASS}--sub opacity_d75 fs_6 mt_xs">${value}</p>
+          <p class="${BLOCKED_CLASS}--sub opacity_d75 fs_6 mt_xs"></p>
         </div>
         <div class="${BLOCKED_CLASS}--right">
           <div class="undo-btn mx_sm px_sm py_xs flex_start text_nowrap bd_radius cs_pointer">
@@ -96,11 +97,10 @@ function showBlockedOverlay(dropdown, value, key) {
       </div>
     </div>`;
 
-  // 隐藏原卡片
-  card.style.display = 'none';
-  videoItem.insertBefore(blocked, card);
-
-  return { blocked, card, videoItem };
+  if (coverImg) blocked.querySelector('img').src = coverImg;
+  blocked.querySelector(`.${BLOCKED_CLASS}--sub`).textContent = value;
+  card.before(blocked);
+  return blocked;
 }
 
 function removeFilterItem(config, key, value) {
@@ -109,20 +109,12 @@ function removeFilterItem(config, key, value) {
   return config.set(key, updated);
 }
 
-function createSubmenu(dropdown, info, config) {
-  if (dropdown.querySelector(`.${MENU_CLASS}`)) return;
-
-  // 让菜单自适应宽度
-  dropdown.style.width = 'auto';
-  dropdown.style.whiteSpace = 'nowrap';
-  for (const child of dropdown.querySelectorAll(':scope > .more_dropdown--dropdown--item')) {
-    child.style.paddingRight = '27px';
-  }
+function createSubmenu(dropdown, info, config, signal) {
+  dropdown.classList.add('bl-filter-host');
 
   // 主菜单项
   const container = document.createElement('div');
   container.className = `more_dropdown--dropdown--item p_relative ${MENU_CLASS}`;
-  container.style.paddingRight = '27px';
 
   const label = document.createElement('span');
   label.textContent = '使用 BiliLoader 屏蔽';
@@ -151,20 +143,20 @@ function createSubmenu(dropdown, info, config) {
         window.BiliComponents.Toast.show({ content: `屏蔽失败：${error.message}` });
         return;
       }
+      if (signal.aborted) return;
       dropdown.style.display = 'none';
       dropdown.closest('.more_dropdown')?.classList.add('hide');
 
-      const result = showBlockedOverlay(dropdown, item.value, item.key);
-      if (result) {
-        result.blocked.querySelector('.undo-btn').addEventListener('click', async () => {
+      const blocked = showBlockedOverlay(dropdown, item.value, item.key);
+      if (blocked) {
+        blocked.querySelector('.undo-btn').addEventListener('click', async () => {
           try {
             await removeFilterItem(config, item.key, item.value);
           } catch (error) {
             window.BiliComponents.Toast.show({ content: `撤销失败：${error.message}` });
             return;
           }
-          result.blocked.remove();
-          result.card.style.display = '';
+          blocked.remove();
         });
       }
     });
@@ -188,20 +180,21 @@ function createSubmenu(dropdown, info, config) {
   dropdown.appendChild(container);
 }
 
-export function installContextMenu(config) {
-  injectStyles();
+export function mountContextMenu({ config, signal, onDispose }) {
+  const style = injectStyles();
 
-  const observer = new MutationObserver(() => {
+  function updateMenus() {
     const dropdowns = document.querySelectorAll(`.more_dropdown--dropdown:not(.${SUBMENU_CLASS})`);
     for (const dropdown of dropdowns) {
       if (dropdown.style.display === 'none') continue;
       if (dropdown.querySelector(`.${MENU_CLASS}`)) continue;
 
       const info = getCardInfo(dropdown);
-      if (info) createSubmenu(dropdown, info, config);
+      if (info) createSubmenu(dropdown, info, config, signal);
     }
-  });
+  }
 
+  const observer = new MutationObserver(updateMenus);
   const target = document.querySelector('.scroll-content>.app_home--video') || document.body;
   observer.observe(target, {
     childList: true,
@@ -209,5 +202,11 @@ export function installContextMenu(config) {
     attributes: true,
     attributeFilter: ['style'],
   });
-  return () => observer.disconnect();
+  onDispose(() => {
+    observer.disconnect();
+    style.remove();
+    document.querySelectorAll('.bl-filter-host').forEach(el => el.classList.remove('bl-filter-host'));
+    document.querySelectorAll(`.${MENU_CLASS}, .${BLOCKED_CLASS}`).forEach(el => el.remove());
+  });
+  updateMenus();
 }

@@ -13,7 +13,7 @@
     "main": "./src/main.js",
     "preload": "./src/preload.js",
     "documentStart": [
-      "./src/modules/visibility.js",
+      "./src/modules/visibility/inject.js",
       "./src/modules/feed-filter/inject.js"
     ],
     "pageScripts": [

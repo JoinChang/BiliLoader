@@ -31,39 +31,63 @@ async function getAnonDanmuToken(roomId, session) {
   });
 }
 
-exports.registerRule = ({ webRequest, config }) => {
+const windowCleanups = new Set();
+
+exports.onActivate = ({ webRequest, config, onDispose }) => {
   webRequest.addRule({
     enabled: () => !!config.get("stealth-live"),
     patterns: ["*://live-trace.bilibili.com/xlive/data-interface/v1/x25Kn/X*"],
     handler: () => ({ redirectURL: "data:application/json,%7B%22code%22%3A0%7D" }),
   });
+  onDispose(() => {
+    for (const cleanup of windowCleanups) cleanup();
+  });
 };
 
-exports.register = (window, isEnabled) => {
-  if (!isEnabled()) return;
+exports.onBrowserWindowCreated = (window, { config }) => {
+  let stop;
+  function setEnabled(enabled) {
+    if (enabled) {
+      stop ??= watchWindow(window.webContents);
+    } else if (stop) {
+      stop();
+      stop = null;
+    }
+  }
 
-  const winSession = window.webContents.session;
+  setEnabled(config.get("stealth-live"));
+  const unsubscribe = config.onChange((key, value) => {
+    if (key === "stealth-live") setEnabled(value);
+  });
+  function cleanup() {
+    windowCleanups.delete(cleanup);
+    window.off("closed", cleanup);
+    unsubscribe();
+    stop?.();
+  }
+  windowCleanups.add(cleanup);
+  window.once("closed", cleanup);
+};
 
-  if (window.__stealthRegistered) return;
-  window.__stealthRegistered = true;
-
-  const wc = window.webContents;
+function watchWindow(wc) {
+  const winSession = wc.session;
+  let disposed = false;
 
   // 预获取 token
   let cachedToken = null;
-  wc.on("did-start-navigation", (_, url) => {
-    if (!isEnabled() || !url.includes("live.bilibili.com")) return;
+  function onNavigation(_, url) {
+    if (!url.includes("live.bilibili.com")) return;
     const roomMatch = url.match(/\/(\d+)/);
     if (roomMatch) {
       getAnonDanmuToken(roomMatch[1], winSession).then((token) => {
         if (token) cachedToken = token;
       });
     }
-  });
+  }
 
   // iframe 加载完成后注入 token + style
-  wc.on("did-frame-finish-load", () => {
-    if (!isEnabled() || !wc.getURL().includes("live.bilibili.com")) return;
+  function onFrameLoaded() {
+    if (!wc.getURL().includes("live.bilibili.com")) return;
     try {
       wc.mainFrame.framesInSubtree.forEach((frame) => {
         if (!frame.url.includes("live.bilibili.com")) return;
@@ -114,28 +138,61 @@ exports.register = (window, isEnabled) => {
           injectToken(cachedToken);
         } else {
           getAnonDanmuToken(roomId, winSession).then((token) => {
-            if (token) { cachedToken = token; injectToken(token); }
+            if (token && !disposed) { cachedToken = token; injectToken(token); }
           });
         }
       });
-    } catch { }
-  });
+    } catch (error) {
+      console.warn("[BiliLoader] 初始化直播间页面失败", error);
+    }
+  }
 
-  // 入场请求 room_id 替换（CDP Fetch）
-  wc.on("did-start-loading", () => {
-    if (!isEnabled() || !wc.getURL().includes("live.bilibili.com")) return;
+  // 每个窗口只安装一组监听，保留其他工具已建立的调试会话。
+  const dbg = wc.debugger;
+  let attached = false;
+  function onRequest(_, method, params) {
+    if (method !== "Fetch.requestPaused") return;
+    const opts = { requestId: params.requestId };
+    opts.url = params.request.url.replace(/room_id=\d+/, "room_id=" + FAKE_ROOM_ID);
+    dbg.sendCommand("Fetch.continueRequest", opts).catch(() => { });
+  }
+
+  function onDetached() {
+    attached = false;
+    dbg.off("message", onRequest);
+  }
+
+  function releaseDebugger() {
+    if (!attached) return;
+    dbg.off("detach", onDetached);
+    onDetached();
+    if (!wc.isDestroyed() && dbg.isAttached()) dbg.detach();
+  }
+
+  async function onLoading() {
+    if (!wc.getURL().includes("live.bilibili.com") || dbg.isAttached()) return;
     try {
-      const dbg = wc.debugger;
-      if (!dbg.isAttached()) dbg.attach("1.3");
-      dbg.sendCommand("Fetch.enable", {
+      dbg.attach("1.3");
+      attached = true;
+      dbg.once("detach", onDetached);
+      dbg.on("message", onRequest);
+      await dbg.sendCommand("Fetch.enable", {
         patterns: [{ urlPattern: "*getInfoByUser*not_mock_enter_effect*", requestStage: "Request" }],
       });
-      dbg.on("message", (_, method, params) => {
-        if (method !== "Fetch.requestPaused") return;
-        const opts = { requestId: params.requestId };
-        opts.url = params.request.url.replace(/room_id=\d+/, "room_id=" + FAKE_ROOM_ID);
-        dbg.sendCommand("Fetch.continueRequest", opts).catch(() => { });
-      });
-    } catch { }
-  });
-};
+    } catch (error) {
+      releaseDebugger();
+      if (!disposed) console.warn("[BiliLoader] 注册直播间请求监听失败", error);
+    }
+  }
+
+  wc.on("did-start-navigation", onNavigation);
+  wc.on("did-frame-finish-load", onFrameLoaded);
+  wc.on("did-start-loading", onLoading);
+  return () => {
+    disposed = true;
+    wc.off("did-start-navigation", onNavigation);
+    wc.off("did-frame-finish-load", onFrameLoaded);
+    wc.off("did-start-loading", onLoading);
+    releaseDebugger();
+  };
+}

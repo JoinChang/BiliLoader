@@ -40,11 +40,11 @@ function createFilterSection(h, { label, configKey, regexConfigKey, config, Pill
   ]);
 }
 
-export function showAdvancedFilterDialog(config) {
+export function createAdvancedFilterDialog(config) {
   const { Checkbox, ContentDialog, PillGroup, Spoiler, TextInput } = window.BiliComponents;
   const opts = { config, PillGroup, TextInput, Checkbox, Spoiler };
 
-  new ContentDialog({
+  return new ContentDialog({
     title: "高级过滤",
     width: 620,
     content: (h) => h("div", {
@@ -56,5 +56,5 @@ export function showAdvancedFilterDialog(config) {
       createFilterSection(h, { ...opts, label: "屏蔽 UID", configKey: "filter-uid", regexConfigKey: null }),
       createFilterSection(h, { ...opts, label: "屏蔽 UP 主", configKey: "filter-upname", regexConfigKey: "filter-upname-regex" }),
     ]),
-  }).show();
+  });
 }

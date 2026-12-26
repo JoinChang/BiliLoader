@@ -380,12 +380,14 @@ function startPreloads(code, injectScripts) {
   new Function("require", "module", "window", "fetch", source)(
     () => ({ ipcRenderer: ipc, webFrame }), module, page, fetch);
   const worlds = new Map();
-  const result = module.exports(runtime, injectScripts, (id, source) => {
+  const urls = new Map();
+  const result = module.exports(runtime, injectScripts, (id, source, url) => {
+    urls.set(id, url);
     if (!worlds.has(id)) worlds.set(id, vm.createContext({ AbortController }));
     return vm.runInContext(source, worlds.get(id));
   }, new Map());
   const jobs = new Map(result.plugins.map(plugin => [plugin.id, plugin.ready()]));
-  return { jobs, styles, page, ipc, worlds };
+  return { jobs, styles, page, ipc, worlds, urls };
 }
 
 test("Preload 各自使用独立的全局对象，停止时移除本插件样式", async () => {
@@ -393,7 +395,7 @@ test("Preload 各自使用独立的全局对象，停止时移除本插件样式
     fixture(path.join(BiliLoader.path.plugins, id), id, "1.0.0", { injects: { preload: "renderer.js" } });
   }
   loadPluginsIfEnabled();
-  const { jobs, styles, ipc, page } = startPreloads(`
+  const { jobs, styles, ipc, page, urls } = startPreloads(`
       if (globalThis.started || typeof require !== "undefined") throw new Error("共享了执行环境");
       globalThis.started = true;
       ctx.insertCSS(ctx.pluginId);
@@ -403,6 +405,10 @@ test("Preload 各自使用独立的全局对象，停止时移除本插件样式
     assert.equal(await job, null);
     assert.equal(readConfig(id).owner, id);
   }
+  const preloadUrls = [...urls.values()].sort();
+  assert.equal(preloadUrls.length, 2);
+  assert.ok(preloadUrls[0].endsWith("/left/renderer.js"));
+  assert.ok(preloadUrls[1].endsWith("/right/renderer.js"));
   assert.deepEqual(styles, new Set(["left", "right"]));
   ipc.emit("BiliLoader.pluginsStopped", {}, ["left"]);
   assert.deepEqual(styles, new Set(["right"]));
@@ -738,6 +744,77 @@ test("卸载失败展示仍在运行的插件，清理数据失败保留重试�
   manager.applyPendingChanges();
   assert.equal(item(), undefined);
   assert.ok(!fs.existsSync(data));
+});
+
+test("附属插件在播放器内清理分享参数，页面退出后恢复默认复制", async t => {
+  const dir = path.join(rendererRoot, "extension");
+  fs.cpSync(path.resolve(__dirname, "../plugins/bililoader-extension/src"), dir, { recursive: true });
+  const { onPageLoaded } = await import(pathToFileURL(path.join(dir, "renderer.js")));
+  const page = new AbortController();
+  let selected = "https://www.bilibili.com/video/BV17x411w7KC?p=2&vd_source=test#reply";
+  const settings = { "clean-share-url": true };
+  global.document = new EventTarget();
+  global.window = { getSelection: () => selected };
+  t.after(() => {
+    page.abort();
+    delete global.document;
+    delete global.window;
+  });
+  onPageLoaded("https://bilipc.bilibili.com/player.html", {
+    config: { get: key => settings[key] },
+    signal: page.signal,
+  });
+  function copy() {
+    const event = new Event("copy", { cancelable: true });
+    const data = new Map();
+    event.clipboardData = { setData: (key, value) => data.set(key, value) };
+    return document.dispatchEvent(event) ? selected : data.get("text/plain");
+  }
+  assert.equal(copy(), "https://www.bilibili.com/video/BV17x411w7KC?p=2#reply");
+  settings["clean-share-url"] = false;
+  assert.equal(copy(), selected);
+  settings["clean-share-url"] = true;
+  selected = "https://www.bilibili.com/video/BV17x411w7KC?title=a%20b";
+  assert.equal(copy(), selected);
+  page.abort();
+  selected += "&from=share";
+  assert.equal(copy(), selected);
+});
+
+test("附属插件沿用休眠设置并随配置、窗口和插件释放直播监听", t => {
+  const app = mockMain(t);
+  const id = "bililoader-extension";
+  const dir = path.join(BiliLoader.path.plugins, id);
+  fs.cpSync(path.resolve(__dirname, "../plugins", id), dir, { recursive: true });
+  loadPluginsIfEnabled();
+  const loader = new PluginMainLoader();
+  loader.initialize();
+  const client = { configService: { customConfig: {} } };
+  loader.onBiliAppReady(client);
+  assert.equal(client.configService.customConfig.fallAsleepTime, 900000);
+  patchConfig(id, { "fall-asleep-time": 0 });
+  loader.onBiliAppReady(client);
+  assert.equal(client.configService.customConfig.fallAsleepTime, -1);
+
+  function openWindow() {
+    const win = new EventEmitter();
+    win.webContents = new EventEmitter();
+    win.webContents.session = { webRequest: { onBeforeRequest() {} } };
+    loader.onBrowserWindowCreated(win);
+    return win;
+  }
+  const first = openWindow();
+  patchConfig(id, { "stealth-live": true });
+  const second = openWindow();
+  assert.equal(first.webContents.listenerCount("did-start-loading"), 1);
+  first.emit("closed");
+  assert.equal(first.webContents.listenerCount("did-start-loading"), 0);
+  patchConfig(id, { "stealth-live": false });
+  assert.equal(second.webContents.listenerCount("did-start-loading"), 0);
+  patchConfig(id, { "stealth-live": true });
+  assert.equal(second.webContents.listenerCount("did-start-loading"), 1);
+  app.emit("will-quit");
+  assert.equal(second.webContents.listenerCount("did-start-loading"), 0);
 });
 
 async function createRendererLoader() {
