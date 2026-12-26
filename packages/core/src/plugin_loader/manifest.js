@@ -2,35 +2,17 @@ const BiliLoader = require("../init/runtime.js");
 const { readConfig } = require("../init/config.js");
 const fs = require("fs");
 const path = require("path");
-const { ipcMain } = require("electron");
+const { app, ipcMain } = require("electron");
 const { log } = require("../logger.js");
 const { isPathWithin, isTrustedMainFrame, isClientIndex, isBilibiliWebUrl } = require("../init/security.js");
 
-const PLUGIN_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._-]*$/;
-const WINDOWS_RESERVED_NAME_RE = /^(?:con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
-const RESERVED_PLUGIN_IDS = new Set([
-  "__proto__",
-  "constructor",
-  "prototype",
-  "toString",
-  "valueOf",
-  "hasOwnProperty",
-  "isPrototypeOf",
-  "propertyIsEnumerable",
-  "toLocaleString",
-]);
+// 客户端自带 Ajv。只编译随加载器发布的 Schema，插件的 $schema 仅供编辑器使用。
+const Ajv = require(path.join(app.getAppPath(), "node_modules", "ajv"));
+const schema = require("./manifest.schema.json");
+const ajv = new Ajv();
+const validateManifest = ajv.compile(schema);
+const isValidPluginId = ajv.compile(schema.definitions.pluginId);
 const SOURCE_META_FILE = ".bililoader-source.json";
-
-function isValidPluginId(id) {
-  return typeof id === "string"
-    && id.length > 0
-    && id.length <= 128
-    && PLUGIN_ID_RE.test(id)
-    && !id.includes("..")
-    && !id.endsWith(".")
-    && !RESERVED_PLUGIN_IDS.has(id)
-    && !WINDOWS_RESERVED_NAME_RE.test(id);
-}
 
 function resolveSafePluginSubpath(pluginPath, relativePath) {
   if (typeof relativePath !== "string" || !relativePath.trim() || relativePath.includes("\0")) return null;
@@ -102,22 +84,13 @@ function safeFile(filePath) {
 }
 
 function readPluginFiles(pluginPath, manifest) {
-  if (!isValidPluginId(manifest?.id)) throw new Error("插件 ID 无效");
-  if (manifest.manifest_version !== undefined && manifest.manifest_version !== 1) {
-    throw new Error("不支持的 manifest_version");
+  if (!validateManifest(manifest)) {
+    const { instancePath, params } = validateManifest.errors[0];
+    const field = [instancePath.slice(1).replaceAll("/", "."), params.additionalProperty, params.missingProperty]
+      .filter(Boolean).join(".");
+    throw new Error(`manifest.json ${field} 格式无效`);
   }
-  if (typeof manifest.name !== "string" || !manifest.name.trim()) throw new Error("插件名称无效");
-  if (manifest.version !== undefined && typeof manifest.version !== "string") throw new Error("插件版本无效");
-  if (manifest.frames !== undefined && !["main", "all"].includes(manifest.frames)) {
-    throw new Error("frames 必须是 main 或 all");
-  }
-  const { dependencies = [], injects = {} } = manifest;
-  if (!Array.isArray(dependencies) || !dependencies.every(isValidPluginId)) {
-    throw new Error("manifest.json 中的 dependencies 必须是有效插件 ID 组成的数组");
-  }
-  if (!injects || typeof injects !== "object" || Array.isArray(injects)) {
-    throw new Error("manifest.json 中的 injects 必须是对象");
-  }
+  const { injects = {} } = manifest;
   function file(value, field) {
     const resolved = safeFile(resolveSafePluginSubpath(pluginPath, value));
     if (!resolved) throw new Error(`manifest.json 的 ${field} 文件不存在或路径非法`);
@@ -130,7 +103,6 @@ function readPluginFiles(pluginPath, manifest) {
   }
   for (const key of ["documentStart", "pageScripts"]) {
     const files = injects[key] === undefined ? [] : injects[key];
-    if (!Array.isArray(files)) throw new Error(`injects.${key} 必须是数组`);
     paths[key] = files.map(value => file(value, "injects." + key));
   }
   let defaults = {};

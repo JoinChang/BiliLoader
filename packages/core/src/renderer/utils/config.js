@@ -39,17 +39,9 @@ export class ConfigManager {
   async patch(changes) {
     if (!this.loaded) throw new Error("配置尚未加载");
     const revision = this._revision;
-    let saved;
-    try {
-      saved = await this.store.patch(changes);
-    } catch (error) {
-      console.error("[BiliLoader] 保存配置失败", error);
-      window.BiliComponents?.Toast.show({ content: "设置保存失败，请检查配置文件及写入权限" });
-      return false;
-    }
+    const saved = await this.store.patch(changes);
     // 广播可能比 invoke 的响应更早到达。
     if (revision === this._revision) this.applyRemoteConfig(saved);
-    return true;
   }
 
   applyRemoteConfig(remoteConfig) {

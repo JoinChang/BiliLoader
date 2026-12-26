@@ -10,7 +10,7 @@ const { isTrustedAppUrl, isClientIndex, isBilibiliWebUrl } = require("./security
 
 const listeners = new Map();
 
-function broadcastConfig(pluginId, config) {
+function broadcastConfig(pluginId, config, changedKeys) {
   if (!electron.app.isReady()) return;
   if (pluginId && BiliLoader.pluginErrors[pluginId]) return;
   const sendToWeb = pluginId && BiliLoader.canInjectWebScripts(pluginId);
@@ -20,12 +20,12 @@ function broadcastConfig(pluginId, config) {
       const main = wc.mainFrame;
       const url = main?.url || wc.getURL();
       if ((pluginId ? isTrustedAppUrl(url) : isClientIndex(url)) || (sendToWeb && isBilibiliWebUrl(url))) {
-        wc.send("BiliLoader.configChanged", pluginId, config);
+        wc.send("BiliLoader.configChanged", pluginId, config, changedKeys);
       }
       if (!sendToWeb) continue;
       for (const frame of main?.framesInSubtree || []) {
         if (frame !== main && isBilibiliWebUrl(frame.url)) {
-          frame.send("BiliLoader.configChanged", pluginId, config);
+          frame.send("BiliLoader.configChanged", pluginId, config, changedKeys);
         }
       }
     } catch (error) {
@@ -130,8 +130,12 @@ function patchConfig(pluginId, changes) {
     throw new Error("无效的配置变更");
   }
   const file = getConfigPath(pluginId);
-  const config = { ...readStoredConfig(file), ...changes };
+  const stored = readStoredConfig(file);
+  const previous = effectiveConfig(pluginId, stored);
+  const config = { ...stored, ...changes };
   const saved = effectiveConfig(pluginId, config);
+  const changedKeys = Object.keys(changes).filter(key =>
+    JSON.stringify(previous[key]) !== JSON.stringify(saved[key]));
   const temp = file + "." + randomUUID() + ".tmp";
   try {
     fs.writeFileSync(temp, JSON.stringify(config, null, 4), { flag: "wx" });
@@ -140,10 +144,11 @@ function patchConfig(pluginId, changes) {
     if (error.code !== "EEXIST") fs.rmSync(temp, { force: true });
     throw error;
   }
-  broadcastConfig(pluginId, saved);
-  if (pluginId) {
+  if (!changedKeys.length) return saved;
+  broadcastConfig(pluginId, saved, changedKeys);
+  for (const key of changedKeys) {
     for (const listener of listeners.get(pluginId) || []) {
-      try { listener(saved); } catch (error) {
+      try { listener(key, saved[key]); } catch (error) {
         log.error("[BiliLoader] 插件配置监听失败", error);
       }
     }

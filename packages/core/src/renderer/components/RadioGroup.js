@@ -28,10 +28,7 @@ export class RadioGroup extends BaseComponent {
       disabled,
       theme: color,
       modelValue: this.value,
-      "onUpdate:modelValue": (val) => {
-        this.value.value = val;
-        onChange(val);
-      },
+      "onUpdate:modelValue": val => this._changeValue(val, onChange),
     };
     this._slots = {
       default: () => options.map((option) => {

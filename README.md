@@ -67,7 +67,7 @@ example-plugin/
     └─manifest.json         // 存放插件信息
 ```
 
-在 `manifest.json` 中按需声明入口，路径相对于插件目录。可选的 `$schema` 让编辑器提供字段补全和校验。
+在 `manifest.json` 中按需声明入口，路径相对于插件目录。安装和启动时都会使用 BiliLoader 随附的 Schema 校验清单。可选的 `$schema` 让编辑器提供字段补全和校验。
 
 ```json
 {
@@ -86,7 +86,7 @@ example-plugin/
 - `injects` 支持 `main`、`preload`、`renderer` 三个入口，以及脚本数组 `documentStart` 和 `pageScripts`。前者在客户端主界面尽早运行，后者默认还会注入哔哩哔哩网页帧。只需要客户端主帧时，在清单顶层设置 `"frames": "main"`。
 - 主进程入口具有 Node.js 权限，请只安装可信插件。运行中的插件更新和卸载在下次启动生效。通过 GitHub 指定标签或分支安装时固定该引用。
 
-插件通过 `ctx` 访问自己的配置和 IPC。Main、Preload 和 Renderer 使用 `ctx.config.get(key)` 读取配置，用 `set(key, value)` 或 `patch(changes)` 保存修改。默认值由清单的 `defaults` 文件提供。Preload 和 Renderer 用 `ctx.ipc.invoke(name, ...args)` 调用本插件在 Main 注册的方法。
+插件通过 `ctx` 访问自己的配置和 IPC。Main、Preload 和 Renderer 使用 `ctx.config.get(key)` 读取配置。用 `await ctx.config.set(key, value)` 保存单个字段，或用 `await ctx.config.patch(changes)` 一次保存多个字段。保存失败时 Promise 会拒绝。默认值由清单的 `defaults` 文件提供。Preload 和 Renderer 用 `ctx.ipc.invoke(name, ...args)` 调用本插件在 Main 注册的方法。
 
 | 环境 | 可用接口 |
 | --- | --- |
@@ -95,7 +95,7 @@ example-plugin/
 | Renderer | 在 `onReady(ctx)`、`onPageLoaded(url, ctx)`、`onPageUnloaded(url, ctx)` 和 `onSettingsPageLoaded(view, ctx)` 中使用 `ctx.config`、`ctx.ipc` 和 `ctx.assets`。设置页提供 `view.bind` 和 `view.createSettingsItem`。 |
 | documentStart / pageScripts | 通过 `ctx.config.get(key)` 和 `ctx.config.onChange(listener)` 只读访问本插件配置。 |
 
-Renderer 的 `ctx.config.onChange((key, value) => …)` 逐字段通知变化，其他环境的 `ctx.config.onChange(config => …)` 接收完整配置。页面脚本与客户端网页共享执行环境，适合处理可公开的配置。
+各环境统一使用 `ctx.config.onChange((key, value) => …)` 监听配置。每个实际变化的字段触发一次回调，返回值是取消订阅的函数。页面脚本与客户端网页共享执行环境，适合处理可公开的配置。
 
 渲染端的 `ctx.signal` 和 `ctx.onDispose(fn)` 跟随当前钩子的作用域。位置变化时释放页面资源，窗口离开时释放 `onReady` 注册的资源。设置控件可以直接绑定配置，保存失败时恢复原值。
 

@@ -16,7 +16,7 @@ function getCardInfo(dropdown) {
 function addFilterItem(config, key, value) {
   const current = config.get(key) || [];
   if (!current.includes(value)) {
-    config.set(key, [...current, value]);
+    return config.set(key, [...current, value]);
   }
 }
 
@@ -106,7 +106,7 @@ function showBlockedOverlay(dropdown, value, key) {
 function removeFilterItem(config, key, value) {
   const current = config.get(key) || [];
   const updated = current.filter(v => v !== value);
-  config.set(key, updated);
+  return config.set(key, updated);
 }
 
 function createSubmenu(dropdown, info, config) {
@@ -143,16 +143,26 @@ function createSubmenu(dropdown, info, config) {
     const el = document.createElement('div');
     el.className = 'more_dropdown--dropdown--item';
     el.textContent = item.label;
-    el.addEventListener('click', (e) => {
+    el.addEventListener('click', async (e) => {
       e.stopPropagation();
-      addFilterItem(config, item.key, item.value);
+      try {
+        await addFilterItem(config, item.key, item.value);
+      } catch (error) {
+        window.BiliComponents.Toast.show({ content: `屏蔽失败：${error.message}` });
+        return;
+      }
       dropdown.style.display = 'none';
       dropdown.closest('.more_dropdown')?.classList.add('hide');
 
       const result = showBlockedOverlay(dropdown, item.value, item.key);
       if (result) {
-        result.blocked.querySelector('.undo-btn').addEventListener('click', () => {
-          removeFilterItem(config, item.key, item.value);
+        result.blocked.querySelector('.undo-btn').addEventListener('click', async () => {
+          try {
+            await removeFilterItem(config, item.key, item.value);
+          } catch (error) {
+            window.BiliComponents.Toast.show({ content: `撤销失败：${error.message}` });
+            return;
+          }
           result.blocked.remove();
           result.card.style.display = '';
         });

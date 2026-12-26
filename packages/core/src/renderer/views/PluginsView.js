@@ -443,7 +443,7 @@ export function mountPluginsView(container, { config, management }) {
         [normalizedUrl]: true,
       };
       if (!state.registries.includes(normalizedUrl)) {
-        if (!await config.set("pluginRegistries", [...state.registries, normalizedUrl])) return;
+        await config.set("pluginRegistries", [...state.registries, normalizedUrl]);
       }
       state.newRegistryInput = "";
       state.showAddRegistry = false;
@@ -455,7 +455,11 @@ export function mountPluginsView(container, { config, management }) {
   }
 
   async function handleRemoveRegistry(url) {
-    await config.set("pluginRegistries", state.registries.filter((item) => item !== url));
+    try {
+      await config.set("pluginRegistries", state.registries.filter((item) => item !== url));
+    } catch (error) {
+      Toast.show({ content: `移除插件源失败：${error.message}` });
+    }
   }
 
   function toggleRegistryExpanded(url) {

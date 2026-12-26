@@ -22,9 +22,9 @@ function createContext(pluginId) {
         return readConfig(pluginId, true)[key];
       },
       set: (key, value) => ctx.config.patch({ [key]: value }),
-      patch(changes) {
+      async patch(changes) {
         assertActive();
-        return patchConfig(pluginId, changes);
+        patchConfig(pluginId, changes);
       },
       onChange(listener) {
         assertActive();

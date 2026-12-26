@@ -12,5 +12,7 @@ if (window === window.top && location.pathname === "/player.html") {
   }
 
   applyPlayerAdFilter(ctx.config.get("filter-player-ad"));
-  ctx.config.onChange(config => applyPlayerAdFilter(config["filter-player-ad"]));
+  ctx.config.onChange((key, value) => {
+    if (key === "filter-player-ad") applyPlayerAdFilter(value);
+  });
 }

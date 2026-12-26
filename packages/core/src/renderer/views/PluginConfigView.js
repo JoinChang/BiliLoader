@@ -330,8 +330,8 @@ export class PluginConfigView {
       ...props,
       defaultValue: config.get(key),
       onChange: async value => {
-        const saved = await config.set(key, value);
-        if (saved && restart && !signal.aborted) {
+        await config.set(key, value);
+        if (restart && !signal.aborted) {
           await new ConfirmDialog({
             title: "需要重启",
             content: "设置已更改，需要重启客户端才能生效。",
@@ -340,7 +340,6 @@ export class PluginConfigView {
             onConfirm: () => this.relaunch(),
           }).show();
         }
-        return saved;
       },
     });
     const unsubscribe = config.onChange((changed, value) => {

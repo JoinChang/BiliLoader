@@ -1,5 +1,6 @@
 import { BaseComponent, Margin } from "./BaseComponent.js";
 import { Pill } from "./Pill.js";
+import { Toast } from "./Toast.js";
 
 export class PillGroup extends BaseComponent {
   constructor({
@@ -28,9 +29,14 @@ export class PillGroup extends BaseComponent {
             new Pill({
               label: item.label,
               value: item.value,
-              onRemove: (val) => {
-                itemsRef.value = itemsRef.value.filter(i => i.value !== val);
-                this._onRemove(val, itemsRef.value);
+              onRemove: async (val) => {
+                const remaining = itemsRef.value.filter(i => i.value !== val);
+                try {
+                  await this._onRemove(val, remaining);
+                  itemsRef.value = remaining;
+                } catch (error) {
+                  Toast.show({ content: `移除失败：${error.message}` });
+                }
               },
               margin: { marginRight: Margin.NONE, marginBottom: Margin.NONE },
             }).renderVNode()

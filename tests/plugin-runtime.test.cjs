@@ -26,7 +26,7 @@ fs.writeFileSync(path.join(rendererRoot, "package.json"), '{"type":"module"}');
 const syncHandlers = new Map();
 const handlers = new Map();
 const electron = {
-  app: { getAppPath: () => root, isReady: () => true },
+  app: { getAppPath: () => path.resolve(__dirname, ".."), isReady: () => true },
   webContents: { getAllWebContents: () => [] },
   ipcMain: {
     on: (channel, fn) => syncHandlers.set(channel, fn),
@@ -50,7 +50,7 @@ const BiliLoader = require("../packages/core/src/init/runtime.js");
 BiliLoader.path.builtinPlugins = path.join(root, "builtin");
 const { readConfig, patchConfig } = require("../packages/core/src/init/config.js");
 const manager = require("../packages/core/src/plugin_loader/manager.js");
-const { resolveDependencies, loadPluginsIfEnabled } = require("../packages/core/src/plugin_loader/manifest.js");
+const { readPluginFiles, resolveDependencies, loadPluginsIfEnabled } = require("../packages/core/src/plugin_loader/manifest.js");
 
 let onPluginsStopped;
 
@@ -132,6 +132,28 @@ test("版本排序忽略构建信息，拒绝残缺和带非法后缀的版本",
   assert.equal(manager.compareVersions("1.2.3+one", "v1.2.3+two"), 0);
   assert.ok(manager.compareVersions("1.2.3-beta.9", "1.2.3-beta.10") > 0);
   assert.ok(manager.compareVersions("1.2.3-beta.10", "1.2.3") > 0);
+});
+
+test("内置插件通过运行时清单校验，未知字段和错误类型定位到对应字段", () => {
+  const plugins = path.resolve(__dirname, "../plugins");
+  for (const entry of fs.readdirSync(plugins, { withFileTypes: true })) {
+    if (!entry.isDirectory()) continue;
+    const dir = path.join(plugins, entry.name);
+    readPluginFiles(dir, JSON.parse(fs.readFileSync(path.join(dir, "manifest.json"), "utf8")));
+  }
+  const manifest = { id: "demo", name: "示例", version: "1.0.0-beta.2+build.1" };
+  readPluginFiles(root, manifest);
+  for (const [invalid, field] of [
+    [{ extra: true }, /extra/],
+    [{ injects: { render: "typo.js" } }, /injects\.render/],
+    [{ dependencies: ["con.txt"] }, /dependencies\.0/],
+    [{ author: {} }, /author/],
+    [{ version: "1.0.0-beta.01" }, /version/],
+    [{ defaults: "../defaults.json" }, /defaults/],
+  ]) {
+    assert.throws(() => readPluginFiles(root, { ...manifest, ...invalid }), field);
+  }
+  assert.throws(() => readPluginFiles(root, { ...manifest, defaults: "missing.json" }), /文件不存在/);
 });
 
 test("重启只应用比本地更新且包内版本与标签一致的暂存包", t => {
@@ -433,7 +455,6 @@ test("页面脚本失败后清理样式并阻止依赖插件的预加载和页�
 });
 
 test("配置按字段合并，默认值不写回，读取失败保留原文件", async t => {
-  global.window = {};
   const { ConfigManager } = await import(pathToFileURL(path.join(rendererRoot, "renderer/utils/config.js")));
   const id = "config-test";
   const dir = path.join(BiliLoader.path.plugins, id);
@@ -463,21 +484,22 @@ test("配置按字段合并，默认值不写回，读取失败保留原文件",
   try {
     await Promise.all([first.load(), second.load()]);
     assert.equal(first.get("timeout"), 900000);
+    const changes = [];
+    second.onChange((key, value) => changes.push([key, value]));
     await Promise.all([first.set("a", true), second.set("b", true)]);
+    await first.set("a", true);
+    assert.deepEqual(changes, [["a", true], ["b", true]]);
     assert.equal(second.get("a"), true);
     assert.equal(first.get("b"), true);
     const file = path.join(BiliLoader.path.data, id, "config.json");
     assert.deepEqual(JSON.parse(fs.readFileSync(file)), { a: true, b: true });
     fs.writeFileSync(file, "{");
-    const errors = t.mock.method(console, "error", () => {});
-    assert.equal(await second.set("a", false), false);
-    assert.equal(errors.mock.callCount(), 1);
+    await assert.rejects(second.set("a", false), SyntaxError);
     assert.equal(second.get("a"), true);
     assert.equal(fs.readFileSync(file, "utf8"), "{");
   } finally {
     first.dispose();
     second.dispose();
-    delete global.window;
   }
   assert.equal(listeners.size, 0);
 });
@@ -494,14 +516,14 @@ test("网页主帧和子帧只接收允许在网页执行的脚本配置", t => 
     [client, web].map(mainFrame => ({ mainFrame, send: mainFrame.send, isDestroyed: () => false })));
   for (const id of ["renderer", "main", "web", "failed"]) {
     const dir = path.join(BiliLoader.path.plugins, id);
-    fixture(dir, id, "1", {
+    fixture(dir, id, "1.0.0", {
       frames: id === "main" ? "main" : "all",
       injects: id === "renderer" ? { renderer: "renderer.js" } : { pageScripts: ["renderer.js"] },
     });
   }
   loadPluginsIfEnabled();
   BiliLoader.pluginErrors.failed = "激活失败";
-  for (const id of ["", "renderer", "main", "failed", "web"]) patchConfig(id, {});
+  for (const id of ["", "renderer", "main", "failed", "web"]) patchConfig(id, { changed: true });
   assert.deepEqual(received, [
     ["client", ""], ["client", "renderer"], ["client", "main"],
     ["client", "web"], ["child", "web"], ["web", "web"],
@@ -520,6 +542,47 @@ function mockMain(t) {
   });
   return app;
 }
+
+test("Main 和 Preload 只通知变更字段，写入失败均拒绝且保留原文件", async t => {
+  mockMain(t);
+  const id = "config-bridge";
+  const dir = path.join(BiliLoader.path.plugins, id);
+  fixture(dir, id, "1.0.0", { injects: { main: "main.js", preload: "renderer.js" } });
+  fs.writeFileSync(path.join(dir, "main.js"), `
+    exports.onActivate = ctx => {
+      ctx.config.onChange((key, value) => recordPluginEvent("main", key, value));
+      ctx.ipc.handle("changed", (key, value) => recordPluginEvent("preload", key, value));
+    };
+  `);
+  const events = [];
+  global.recordPluginEvent = (...args) => events.push(args);
+  loadPluginsIfEnabled();
+  const loader = new PluginMainLoader();
+  loader.initialize();
+  const { jobs, ipc, page, worlds } = startPreloads(`
+    ctx.config.onChange((key, value) => ctx.ipc.invoke("changed", key, value));
+    globalThis.save = () => ctx.config.set("a", 2);
+  `);
+  t.after(() => page.dispatchEvent(new Event("pagehide")));
+  assert.equal(await jobs.get(id), null);
+  t.mock.method(electron.webContents, "getAllWebContents", () => [{
+    isDestroyed: () => false,
+    mainFrame: { url: "https://bilipc.bilibili.com/player.html" },
+    send: (channel, ...args) => ipc.emit(channel, {}, ...args),
+  }]);
+  const { config } = loader.contexts.get(id).ctx;
+  assert.equal(await config.patch({ a: 1, b: "ok" }), undefined);
+  await config.patch({ a: 1, b: "ok" });
+  for (const scope of ["preload", "main"]) {
+    assert.deepEqual(events.filter(([source]) => source === scope), [[scope, "a", 1], [scope, "b", "ok"]]);
+  }
+  const file = path.join(BiliLoader.path.data, id, "config.json");
+  fs.writeFileSync(file, "{");
+  await assert.rejects(config.set("a", 2), SyntaxError);
+  const [preload] = worlds.values();
+  await assert.rejects(preload.save(), SyntaxError);
+  assert.equal(fs.readFileSync(file, "utf8"), "{");
+});
 
 test("客户端就绪或窗口创建失败后注销 IPC 和后续钩子", async t => {
   mockMain(t);
@@ -563,7 +626,7 @@ test("异步激活失败时逆序释放依赖链，保留无关插件和客户�
   const dependencies = { base: [], bridge: ["base"], child: ["bridge"], other: [] };
   for (const [id, deps] of Object.entries(dependencies)) {
     const dir = path.join(BiliLoader.path.plugins, id);
-    fixture(dir, id, "1", { dependencies: deps, injects: id === "bridge" ? {} : { main: "main.js" } });
+    fixture(dir, id, "1.0.0", { dependencies: deps, injects: id === "bridge" ? {} : { main: "main.js" } });
     fs.writeFileSync(path.join(dir, "main.js"), `
       exports.onActivate = async ctx => {
         ctx.ipc.handle("test", () => true);

@@ -23,12 +23,7 @@ export function createAboutSection(view, management) {
   const channelSelect = new Select({
     defaultValue: currentChannel(),
     options: CHANNEL_OPTIONS,
-    onChange: async (value) => {
-      const ok = await view.config.set("updateChannel", value);
-      if (!ok) {
-        channelSelect.setValue(currentChannel());
-      }
-    },
+    onChange: value => view.config.set("updateChannel", value),
     margin: { marginTop: Margin.NONE },
   });
 

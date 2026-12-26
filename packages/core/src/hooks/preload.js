@@ -32,9 +32,11 @@ async function injectScripts({ id, sources, config }) {
     ((ctx) => {
       ${sources.join("\n;\n")}
     })({ config });
-    return next => {
+    return (next, keys) => {
       current = next;
-      for (const listener of listeners) listener(current);
+      for (const key of keys) {
+        for (const listener of listeners) listener(key, current[key]);
+      }
     };
   })`);
   const update = run(config);
@@ -42,9 +44,9 @@ async function injectScripts({ id, sources, config }) {
   configUpdates.get(id).push(update);
 }
 
-ipcRenderer.on("BiliLoader.configChanged", (_event, id, config) => {
+ipcRenderer.on("BiliLoader.configChanged", (_event, id, config, changedKeys) => {
   for (const update of configUpdates.get(id) || []) {
-    try { update(config); } catch (error) {
+    try { update(config, changedKeys); } catch (error) {
       console.error("[BiliLoader] 同步页面脚本配置失败", error);
     }
   }

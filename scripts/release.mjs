@@ -10,6 +10,7 @@ const ROOT = path.resolve(__dirname, "..");
 const SEMVER_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
 const VERSION_FILES = [
   "package.json",
+  "package-lock.json",
   "packages/core/package.json",
   "plugins/bililoader-extension/manifest.json",
 ];
@@ -72,6 +73,7 @@ function updateVersionFile(relPath, nextVersion) {
   const lineEnding = raw.includes("\r\n") ? "\r\n" : "\n";
   const data = JSON.parse(raw);
   data.version = nextVersion;
+  if (relPath === "package-lock.json") data.packages[""].version = nextVersion;
   const formatted = JSON.stringify(data, null, 2).replace(/\n/g, lineEnding) + lineEnding;
   fs.writeFileSync(filePath, formatted, "utf8");
 }
@@ -99,7 +101,7 @@ function main() {
   if (dryRun) {
     console.log("[dry-run] 将更新以下版本文件:");
     for (const file of VERSION_FILES) console.log(`  - ${file}`);
-    console.log(`[dry-run] 将运行语法检查并创建提交: chore(release): ${tag}`);
+    console.log(`[dry-run] 将运行语法检查和回归测试并创建提交: chore(release): ${tag}`);
     console.log(`[dry-run] 将创建标签: ${tag}`);
     if (push) {
       console.log(`[dry-run] 将推送 main 分支与标签 ${tag} 到 origin`);

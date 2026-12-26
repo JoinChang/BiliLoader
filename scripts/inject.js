@@ -64,6 +64,9 @@ function readArchive(archive) {
   if (pkg.name !== "bilibili" || !pkg.version || (pkg.main && pkg.main !== "index.js")) {
     throw new Error("无法识别哔哩哔哩客户端入口");
   }
+  if (!files.node_modules?.files.ajv?.files["package.json"]) {
+    throw new Error("客户端缺少校验插件清单所需的 ajv");
+  }
   const index = readEntry("index.js");
   const injected = index.toString("utf8", 0, marker.length) === marker;
   if (injected !== !!files["_index.js"]) throw new Error("客户端入口与 BiliLoader 备份不匹配");

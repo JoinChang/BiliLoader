@@ -17,5 +17,8 @@
     "setup": "node scripts/install.js",
     "pack": "node scripts/pack-release.mjs",
     "release": "node scripts/release.mjs"
+  },
+  "devDependencies": {
+    "ajv": "8.20.0"
   }
 }

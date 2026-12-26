@@ -1,3 +1,5 @@
+import { Toast } from "./Toast.js";
+
 export const Margin = Object.freeze({
     NONE: "none",
     ZERO: "0",
@@ -35,12 +37,10 @@ export class BaseComponent {
         this.setValue(value);
         const revision = this._revision;
         try {
-            const saved = await onChange(value);
-            if (saved === false && revision === this._revision) this.setValue(previous);
-            return saved;
+            await onChange(value);
         } catch (error) {
             if (revision === this._revision) this.setValue(previous);
-            throw error;
+            Toast.show({ content: `设置保存失败：${error.message}` });
         }
     }
 

@@ -3,18 +3,16 @@ function createFilterSection(h, { label, configKey, regexConfigKey, config, Pill
 
   const pillGroup = new PillGroup({
     items,
-    onRemove: (_, remaining) => {
-      config.set(configKey, remaining.map(i => i.value));
-    },
+    onRemove: (_, remaining) => config.set(configKey, remaining.map(i => i.value)),
   });
 
   const inputVNode = new TextInput({
     placeholder: "输入后按回车添加",
-    onSubmit: (val) => {
-      pillGroup.addItem(val);
+    onSubmit: async (val) => {
       const current = config.get(configKey) || [];
       if (!current.includes(val)) {
-        config.set(configKey, [...current, val]);
+        await config.set(configKey, [...current, val]);
+        pillGroup.addItem(val);
       }
     },
   }).renderVNode();

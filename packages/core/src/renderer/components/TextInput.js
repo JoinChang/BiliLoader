@@ -1,4 +1,5 @@
 import { BaseComponent, Margin } from "./BaseComponent.js";
+import { Toast } from "./Toast.js";
 
 export const TextInputSize = Object.freeze({
   SM: "small",
@@ -38,11 +39,15 @@ export class TextInput extends BaseComponent {
               disabled,
               placeholder,
               modelValue: val.value,
-              "onUpdate:modelValue": (v) => { val.value = v; onChange(v); },
-              onKeydown: (e) => {
-                if (e.key === "Enter" && val.value.trim()) {
-                  onSubmit(val.value.trim());
-                  val.value = "";
+              "onUpdate:modelValue": v => this._changeValue(v, onChange),
+              onKeydown: async (e) => {
+                const submitted = val.value;
+                if (e.key !== "Enter" || !submitted.trim()) return;
+                try {
+                  await onSubmit(submitted.trim());
+                  if (val.value === submitted) this.setValue("");
+                } catch (error) {
+                  Toast.show({ content: `提交失败：${error.message}` });
                 }
               },
             }),

@@ -21,8 +21,8 @@ exports.onBiliAppReady = (app, { config }) => {
 exports.onBrowserWindowCreated = (window, { config }) => {
   const enabled = () => !!config.get("stealth-live");
   stealth.register(window, enabled);
-  const unsubscribe = config.onChange(settings => {
-    if (settings["stealth-live"]) stealth.register(window, enabled);
+  const unsubscribe = config.onChange((key, value) => {
+    if (key === "stealth-live" && value) stealth.register(window, enabled);
   });
   window.once("closed", unsubscribe);
 };

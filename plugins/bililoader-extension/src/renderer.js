@@ -46,14 +46,7 @@ function createCdnLineSelects({ label, tooltipText, allNodes, type, configKey, o
     options: init.regionOptions,
     onChange: async (region) => {
       if (region === "__custom__") return;
-      if (!region) {
-        nodeSelect.setOptions(DEFAULT_NODE_OPTIONS, "");
-        if (!await config.set(configKey, "")) applyNodesFromConfig();
-      } else {
-        const options = nodeOptionsOf(region);
-        nodeSelect.setOptions(options, options[0].value);
-        if (!await config.set(configKey, options[0].value)) applyNodesFromConfig();
-      }
+      await config.set(configKey, region ? nodeOptionsOf(region)[0].value : "");
     },
     margin: { marginTop: Margin.NONE },
   });

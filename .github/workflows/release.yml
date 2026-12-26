@@ -55,6 +55,9 @@ jobs:
         with:
           node-version: 20
 
+      - name: Install test dependencies
+        run: npm ci --ignore-scripts
+
       - name: Pack and verify release archive
         shell: bash
         env:

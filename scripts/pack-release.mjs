@@ -131,6 +131,7 @@ function copyFiltered(src, dest) {
 
 function writeReleasePackageJson(destPath) {
   const pkg = readJson("package.json");
+  delete pkg.devDependencies;
   const releasePkg = {
     ...pkg,
     scripts: {
@@ -187,6 +188,10 @@ function main() {
   const { version, tag } = verifyVersions(options.tag);
   console.log(`版本校验通过: ${tag} (${version})`);
   runSyntaxChecks();
+  execFileSync(process.execPath, ["--test", "tests/plugin-runtime.test.cjs"], {
+    cwd: ROOT,
+    stdio: "inherit",
+  });
 
   if (options.checkOnly) return;
 

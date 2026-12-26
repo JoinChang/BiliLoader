@@ -5,7 +5,9 @@ const FIRST_PLUGIN_WORLD = 1000;
 
 function preloadContext(plugin, bindings, signal) {
   const { id, manifest } = plugin;
-  const { patch, onChange } = bindings.config;
+  async function patch(changes) {
+    await bindings.config.patch(changes);
+  }
   return {
     pluginId: id,
     manifest,
@@ -23,7 +25,11 @@ function preloadContext(plugin, bindings, signal) {
       },
       set: (key, value) => patch({ [key]: value }),
       patch,
-      onChange,
+      onChange(listener) {
+        return bindings.config.onChange((config, keys) => {
+          for (const key of keys) listener(key, config[key]);
+        });
+      },
     },
     insertCSS(css) {
       if (signal.aborted) throw new Error("插件已停止：" + id);

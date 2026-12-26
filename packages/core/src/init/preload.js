@@ -11,9 +11,9 @@ const stopped = new Set();
 const stopListeners = new Set();
 const configListeners = new Map();
 
-function notify(listeners, value) {
+function notify(listeners, ...args) {
   for (const listener of listeners) {
-    try { listener(value); } catch (error) {
+    try { listener(...args); } catch (error) {
       console.error("[BiliLoader] 事件回调执行失败", error);
     }
   }
@@ -33,9 +33,9 @@ function onPluginsStopped(listener) {
   return () => stopListeners.delete(listener);
 }
 
-ipcRenderer.on("BiliLoader.configChanged", (_event, id, config) => {
+ipcRenderer.on("BiliLoader.configChanged", (_event, id, config, changedKeys) => {
   const listeners = configListeners.get(id);
-  if (listeners) notify(listeners, config);
+  if (listeners) notify(listeners, config, changedKeys);
 });
 
 function subscribe(id, listener) {

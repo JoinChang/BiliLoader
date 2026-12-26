@@ -46,14 +46,14 @@ let updateInProgress = false;
 const PROGRESS_THROTTLE_MS = 60;
 
 // GitHub 标签允许 v 前缀。排序忽略构建标识，校验安装包时保留它。
-const VERSION_PATTERN = /^[vV]?((?:0|[1-9]\d*)\.(?:0|[1-9]\d*)\.(?:0|[1-9]\d*))(?:-([A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*))?(?:\+[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*)?$/;
+const VERSION_PATTERN = new RegExp(require("../plugin_loader/manifest.schema.json").properties.version.pattern);
 
 function parseReleaseTag(version) {
-  const match = typeof version === "string" && VERSION_PATTERN.exec(version);
-  if (!match) return null;
-  const prerelease = match[2] ? match[2].split(".") : [];
-  if (prerelease.some(id => /^0\d+$/.test(id))) return null;
-  return { core: match[1].split("."), prerelease, exact: version.replace(/^v/i, "") };
+  if (typeof version !== "string" || !VERSION_PATTERN.test(version)) return null;
+  const exact = version.replace(/^v/i, "");
+  const [ordered] = exact.split("+");
+  const [core, ...suffix] = ordered.split("-");
+  return { core: core.split("."), prerelease: suffix.length ? suffix.join("-").split(".") : [], exact };
 }
 
 function parseVersion(version) {
