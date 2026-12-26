@@ -997,7 +997,21 @@ function applyPendingUpdate(profilePath, homePath) {
       throw new Error("待应用更新目录不能是符号链接");
     }
     validateExtractedTree(applyingDir);
-    verifyPendingManifest(applyingDir);
+    const manifest = verifyPendingManifest(applyingDir);
+    // 用户可能在下载后、重启前已手动升级，应用时以磁盘上的版本为准。
+    const target = parseVersion(manifest.version).exact;
+    for (const file of ["package.json", "packages/core/package.json"]) {
+      if (!Object.hasOwn(manifest.files, file)
+        || JSON.parse(fs.readFileSync(path.join(applyingDir, file), "utf8")).version !== target) {
+        throw new Error(`更新包 ${file} 与目标版本 ${target} 不一致`);
+      }
+    }
+    const current = JSON.parse(fs.readFileSync(path.join(home, "packages/core/package.json"), "utf8")).version;
+    if (compareVersions(current, target) <= 0) {
+      cleanupUpdateDir(applyingDir);
+      console.log(`[BiliLoader] 当前版本 ${current}，跳过已过期的更新 ${target}`);
+      return false;
+    }
     backupDir = fs.mkdtempSync(path.join(home, ".bililoader-backup-"));
     syncUpdateFiles(applyingDir, home, backupDir, changes);
   } catch (error) {

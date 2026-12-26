@@ -134,6 +134,33 @@ test("版本排序忽略构建信息，拒绝残缺和带非法后缀的版本",
   assert.ok(manager.compareVersions("1.2.3-beta.10", "1.2.3") > 0);
 });
 
+test("重启只应用比本地更新且包内版本与标签一致的暂存包", t => {
+  const { applyPendingUpdate, writePendingManifest } = require("../packages/core/src/init/updater.js");
+  const home = path.join(root, "installed");
+  const pending = path.join(root, "pending-update");
+  function stage(dir, version) {
+    const core = path.join(dir, "packages/core");
+    fs.mkdirSync(path.join(core, "src"), { recursive: true });
+    for (const parent of [dir, core]) {
+      fs.writeFileSync(path.join(parent, "package.json"), JSON.stringify({ version }));
+    }
+    fs.writeFileSync(path.join(core, "src/entry.js"), "// " + version);
+  }
+  stage(home, "1.2.0");
+  const error = t.mock.method(console, "error", () => {});
+  for (const [version, tag] of [["1.1.0", "v1.1.0"], ["1.2.0", "v1.2.0"], ["1.3.0", "v1.4.0"], ["1.3.0", "v1.3.0"]]) {
+    stage(pending, version);
+    writePendingManifest(pending, { tagName: tag });
+    const applied = applyPendingUpdate(root, home);
+    assert.equal(applied, tag === "v1.3.0");
+    assert.equal(fs.existsSync(pending), false);
+    assert.equal(fs.readFileSync(path.join(home, "packages/core/src/entry.js"), "utf8"),
+      applied ? "// 1.3.0" : "// 1.2.0");
+  }
+  assert.equal(error.mock.callCount(), 1);
+  assert.match(error.mock.calls[0].arguments[1], /版本.*不一致/);
+});
+
 test("更新按本地来源重新解析，版本变化或新增入口被取消时保留原包，允许重试", async t => {
   const id = "remote";
   const dir = path.join(BiliLoader.path.plugins, id);
