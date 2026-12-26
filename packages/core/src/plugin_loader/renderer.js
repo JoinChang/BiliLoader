@@ -51,8 +51,10 @@ export class PluginRendererLoader {
   }
 
   async activate(id, plugin, controller) {
-    if (plugin.error) {
-      rendererErrors[id] = plugin.error;
+    const preloadError = await plugin.ready();
+    if (controller.signal.aborted) return;
+    if (preloadError) {
+      rendererErrors[id] = preloadError;
       return;
     }
     const failed = plugin.manifest.dependencies?.find(dep => rendererErrors[dep]);

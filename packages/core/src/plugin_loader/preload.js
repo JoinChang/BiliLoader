@@ -41,46 +41,27 @@ function preloadContext(plugin, bindings, signal) {
   };
 }
 
-module.exports = async ({ plugins, pluginBindings, onPluginsStopped, management }, injectScripts, loadFunction) => {
+module.exports = ({ plugins, pluginBindings, onPluginsStopped, management }, injectScripts, loadFunction, earlyErrors) => {
   const controllers = new Map();
-  const failed = new Set();
+  const jobs = new Map();
   function stop(id) {
-    failed.add(id);
     controllers.get(id)?.abort();
     controllers.delete(id);
   }
-  const unsubscribe = onPluginsStopped(ids => ids.forEach(stop));
-  const lifetime = new AbortController();
-  window.addEventListener("pagehide", () => {
-    lifetime.abort();
-    unsubscribe();
-    for (const id of [...controllers.keys()].reverse()) stop(id);
-  }, { once: true });
 
-  const entries = [];
-  for (const [index, plugin] of plugins.entries()) {
-    if (lifetime.signal.aborted) return;
-    const { id, manifest, preload, renderer } = plugin;
-    const entry = { id, manifest, renderer, error: plugin.error };
-    entries.push(entry);
-    const dependency = manifest.dependencies?.find(dep => failed.has(dep));
-    if (dependency) entry.error = "依赖预加载失败：" + dependency;
-    if (entry.error || failed.has(id)) {
-      stop(id);
-      continue;
+  async function prepare(plugin, index, bindings, signal) {
+    const { id, manifest, preload } = plugin;
+    if (plugin.error) return plugin.error;
+    if (earlyErrors.has(id)) return "documentStart：" + earlyErrors.get(id);
+    for (const dep of manifest.dependencies || []) {
+      if (await jobs.get(dep)) return "依赖预加载失败：" + dep;
     }
-    if (!preload && !renderer) continue;
-    const controller = new AbortController();
-    controllers.set(id, controller);
-    const { signal } = controller;
-    const bindings = pluginBindings(id, signal);
-    if (renderer) Object.assign(entry, bindings);
-    if (!preload) continue;
-    try {
+    if (signal.aborted) return "插件已停止";
+    if (preload) {
       const response = await fetch(`bililoader:///${preload}`, { signal });
       if (!response.ok) throw new Error("加载插件 preload 失败: HTTP " + response.status);
       const code = await response.text();
-      if (signal.aborted) continue;
+      if (signal.aborted) return "插件已停止";
       const run = await loadFunction(FIRST_PLUGIN_WORLD + index, `(bridge => {
         const controller = new AbortController();
         bridge.onDispose(() => controller.abort());
@@ -90,25 +71,43 @@ module.exports = async ({ plugins, pluginBindings, onPluginsStopped, management 
         })({ ...bridge, signal: controller.signal });
       })`);
       if (!signal.aborted) await run(preloadContext(plugin, bindings, signal));
-    } catch (error) {
-      if (signal.aborted) continue;
-      stop(id);
-      entry.error = "preload：" + (error.message || String(error));
-      console.error("[BiliLoader] " + id, error);
     }
+    if (!signal.aborted && manifest.injects?.pageScripts?.length) {
+      // 预加载可能刚更新过配置，执行前再获取当前插件的脚本和快照。
+      const [script] = ipcRenderer.sendSync("BiliLoader.getPageScripts", id);
+      if (script) await injectScripts(script);
+    }
+    return null;
   }
 
-  if (lifetime.signal.aborted) return;
-  const scripts = ipcRenderer.sendSync("BiliLoader.getPageScripts");
-  for (const script of scripts) {
-    if (failed.has(script.id)) continue;
-    try {
-      await injectScripts(script);
-    } catch (error) {
-      stop(script.id);
-      entries.find(entry => entry.id === script.id).error = "pageScripts：" + (error.message || String(error));
-      console.error("[BiliLoader] 页面脚本执行失败", error);
-    }
-  }
+  // 主进程已按依赖排序。独立插件并行启动，依赖插件等待上游的页面脚本执行成功。
+  const entries = plugins.map((plugin, index) => {
+    const { id, manifest, renderer } = plugin;
+    const controller = new AbortController();
+    controllers.set(id, controller);
+    const { signal } = controller;
+    const bindings = pluginBindings(id, signal);
+    const stopped = new Promise(resolve => {
+      signal.addEventListener("abort", () => resolve("插件已停止"), { once: true });
+    });
+    const job = Promise.race([prepare(plugin, index, bindings, signal), stopped])
+      .catch(error => {
+        console.error("[BiliLoader] " + id, error);
+        return "预加载失败：" + (error.message || String(error));
+      })
+      .then(error => {
+        if (error) stop(id);
+        return error;
+      });
+    jobs.set(id, job);
+    const entry = { id, manifest, renderer, ready: () => job };
+    if (renderer) Object.assign(entry, bindings);
+    return entry;
+  });
+  const unsubscribe = onPluginsStopped(ids => ids.forEach(stop));
+  window.addEventListener("pagehide", () => {
+    unsubscribe();
+    for (const id of [...controllers.keys()].reverse()) stop(id);
+  }, { once: true });
   return { plugins: entries, onPluginsStopped, management };
 };

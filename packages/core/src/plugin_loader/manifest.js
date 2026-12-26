@@ -285,15 +285,16 @@ ipcMain.on("BiliLoader.documentStart", event => {
   }));
 });
 
-ipcMain.on("BiliLoader.getPageScripts", event => {
+ipcMain.on("BiliLoader.getPageScripts", (event, pluginId) => {
   const client = isTrustedMainFrame(event);
   if (!client && !isBilibiliWebUrl(event.senderFrame?.url)) {
     event.returnValue = [];
     return;
   }
-  event.returnValue = pageScriptEntries.filter(({ id }) =>
-    client ? !BiliLoader.pluginErrors[id] : BiliLoader.canInjectWebScripts(id)
-  ).map(script => ({
+  event.returnValue = pageScriptEntries.filter(({ id }) => {
+    if (pluginId !== undefined && pluginId !== id) return false;
+    return client ? !BiliLoader.pluginErrors[id] : BiliLoader.canInjectWebScripts(id);
+  }).map(script => ({
     ...script, config: readConfig(script.id),
   }));
 });

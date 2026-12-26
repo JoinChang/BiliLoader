@@ -54,13 +54,16 @@ ipcRenderer.on("BiliLoader.pluginsStopped", (_event, ids) => {
 });
 
 async function injectEntries(channel) {
+  const errors = new Map();
   for (const entry of ipcRenderer.sendSync(channel)) {
     try {
       await injectScripts(entry);
     } catch (error) {
+      errors.set(entry.id, error.message || String(error));
       console.error(`[BiliLoader] 插件 ${entry.id} 页面脚本执行失败`, error);
     }
   }
+  return errors;
 }
 
 // 非受信任主帧（如直播间 iframe、活动页）仅注入只读 pageScripts，不暴露 BiliLoader API、插件 preload 或 renderer。
@@ -81,14 +84,15 @@ async function loadCore(file) {
 
 // 先安装首屏过滤，再异步加载依赖 DOM、客户端桥接和 Vue 的插件。
 async function loadPreload() {
-  if (location.pathname.endsWith("/index.html")) await injectEntries("BiliLoader.documentStart");
+  const errors = location.pathname.endsWith("/index.html")
+    ? await injectEntries("BiliLoader.documentStart") : new Map();
   const runtime = await loadCore("init/preload.js");
   if (!runtime) return;
   const loadPlugins = await loadCore("plugin_loader/preload.js");
-  return loadPlugins(runtime, injectScripts, loadFunction);
+  return loadPlugins(runtime, injectScripts, loadFunction, errors);
 }
 
-// 渲染插件依赖 preload 暴露的 API，两个事件的完成顺序不固定。
+// 框架只等待 DOM 和插件任务注册。各渲染入口自行等待对应的预加载任务。
 const domReady = new Promise(resolve => {
   document.addEventListener("DOMContentLoaded", resolve, { once: true });
 });

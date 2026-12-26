@@ -129,10 +129,10 @@ exports.PluginMainLoader = class {
     delete this.pluginExports[id];
   }
 
-  _activationRejected(id, error) {
+  _stopFailedPlugin(id, hook, error) {
     if (!this.contexts.has(id)) return;
-    this._report(id, "onActivate", error);
-    // 异步激活返回时，依赖它的插件可能已经启动，包括没有主进程入口的中间依赖。
+    this._report(id, hook, error);
+    // 依赖链可能包含没有主进程入口的中间插件。
     const failed = new Set([id]);
     for (const candidate of BiliLoader.pluginOrder) {
       const dependency = BiliLoader.plugins[candidate].manifest.dependencies?.find(dep => failed.has(dep));
@@ -157,7 +157,7 @@ exports.PluginMainLoader = class {
   }
 
   _report(id, hook, error) {
-    BiliLoader.pluginErrors[id] = hook + "：" + (error?.message || String(error));
+    BiliLoader.pluginErrors[id] ||= hook + "：" + (error?.message || String(error));
     log.error(`[BiliLoader] 插件 ${id} 的 ${hook} 执行失败`, error);
   }
 
@@ -167,8 +167,8 @@ exports.PluginMainLoader = class {
     // 窗口构造和客户端启动均为同步入口，不能等待插件的后台工作。
     if (result?.then) {
       Promise.resolve(result).catch(error => {
-        if (hook === "onActivate") this._activationRejected(id, error);
-        else this._report(id, hook, error);
+        if (hook === "onDeactivate") this._report(id, hook, error);
+        else this._stopFailedPlugin(id, hook, error);
       });
     }
   }
@@ -176,7 +176,7 @@ exports.PluginMainLoader = class {
   _callPluginHook(hook, target) {
     for (const id of this.contexts.keys()) {
       try { this._invoke(id, hook, target); } catch (error) {
-        this._report(id, hook, error);
+        this._stopFailedPlugin(id, hook, error);
       }
     }
   }

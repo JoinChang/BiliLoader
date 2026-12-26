@@ -314,11 +314,7 @@ test("插件配置与 IPC 绑定到自身，停止后拒绝旧引用并解除订
   assert.deepEqual(await second.config.read(), {});
 });
 
-test("Preload 各自使用独立的全局对象，停止时移除本插件样式", async () => {
-  for (const id of ["left", "right"]) {
-    fixture(path.join(BiliLoader.path.plugins, id), id, "1.0.0", { injects: { preload: "renderer.js" } });
-  }
-  loadPluginsIfEnabled();
+function startPreloads(code, injectScripts) {
   const { runtime, ipc } = clientFrame("player.html");
   const styles = new Set();
   const webFrame = {
@@ -329,33 +325,84 @@ test("Preload 各自使用独立的全局对象，停止时移除本插件样式
     removeInsertedCSS: key => styles.delete(key),
   };
   const page = new EventTarget();
-  const fetch = async () => ({
-    ok: true,
-    text: async () => `
-      if (globalThis.started || typeof require !== "undefined") throw new Error("共享了执行环境");
-      globalThis.started = true;
-      ctx.insertCSS(ctx.pluginId);
-      await ctx.config.set("owner", ctx.pluginId);
-    `,
-  });
+  const fetch = async () => ({ ok: true, text: async () => code });
   const source = fs.readFileSync(require.resolve("../packages/core/src/plugin_loader/preload.js"), "utf8");
   const module = {};
   new Function("require", "module", "window", "fetch", source)(
     () => ({ ipcRenderer: ipc, webFrame }), module, page, fetch);
   const worlds = new Map();
-  const result = await module.exports(runtime, null, (id, code) => {
+  const result = module.exports(runtime, injectScripts, (id, source) => {
     if (!worlds.has(id)) worlds.set(id, vm.createContext({ AbortController }));
-    return vm.runInContext(code, worlds.get(id));
-  });
-  for (const plugin of result.plugins) {
-    assert.equal(plugin.error, undefined);
-    assert.equal(readConfig(plugin.id).owner, plugin.id);
+    return vm.runInContext(source, worlds.get(id));
+  }, new Map());
+  const jobs = new Map(result.plugins.map(plugin => [plugin.id, plugin.ready()]));
+  return { jobs, styles, page, ipc, worlds };
+}
+
+test("Preload 各自使用独立的全局对象，停止时移除本插件样式", async () => {
+  for (const id of ["left", "right"]) {
+    fixture(path.join(BiliLoader.path.plugins, id), id, "1.0.0", { injects: { preload: "renderer.js" } });
+  }
+  loadPluginsIfEnabled();
+  const { jobs, styles, ipc, page } = startPreloads(`
+      if (globalThis.started || typeof require !== "undefined") throw new Error("共享了执行环境");
+      globalThis.started = true;
+      ctx.insertCSS(ctx.pluginId);
+      await ctx.config.set("owner", ctx.pluginId);
+  `);
+  for (const [id, job] of jobs) {
+    assert.equal(await job, null);
+    assert.equal(readConfig(id).owner, id);
   }
   assert.deepEqual(styles, new Set(["left", "right"]));
   ipc.emit("BiliLoader.pluginsStopped", {}, ["left"]);
   assert.deepEqual(styles, new Set(["right"]));
   page.dispatchEvent(new Event("pagehide"));
   assert.equal(styles.size, 0);
+});
+
+test("挂起的 Preload 只阻塞依赖方，停止时立即释放", async () => {
+  for (const id of ["a-slow", "child", "other"]) {
+    fixture(path.join(BiliLoader.path.plugins, id), id, "1.0.0", {
+      injects: { preload: "renderer.js" },
+      dependencies: id === "child" ? ["a-slow"] : [],
+    });
+  }
+  loadPluginsIfEnabled();
+  const { jobs, styles, ipc, page } = startPreloads(`
+    ctx.insertCSS(ctx.pluginId);
+    if (ctx.pluginId === "a-slow") await new Promise(() => {});
+  `);
+  assert.equal(await jobs.get("other"), null);
+  assert.deepEqual(styles, new Set(["a-slow", "other"]));
+  ipc.emit("BiliLoader.pluginsStopped", {}, ["child", "a-slow"]);
+  assert.match(await jobs.get("a-slow"), /已停止/);
+  assert.match(await jobs.get("child"), /已停止/);
+  assert.deepEqual(styles, new Set(["other"]));
+  page.dispatchEvent(new Event("pagehide"));
+});
+
+test("页面脚本失败后清理样式并阻止依赖插件的预加载和页面脚本", async t => {
+  const scripts = [];
+  for (const id of ["base", "dependent", "separate"]) {
+    fixture(path.join(BiliLoader.path.plugins, id), id, "1.0.0", {
+      injects: { preload: "renderer.js", pageScripts: ["renderer.js"] },
+      dependencies: id === "dependent" ? ["base"] : [],
+    });
+  }
+  loadPluginsIfEnabled();
+  const errors = t.mock.method(console, "error", () => {});
+  const { jobs, styles, page } = startPreloads("ctx.insertCSS(ctx.pluginId)", ({ id }) => {
+    scripts.push(id);
+    if (id === "base") throw new Error("script failed");
+  });
+  assert.match(await jobs.get("base"), /script failed/);
+  assert.match(await jobs.get("dependent"), /依赖.*base/);
+  assert.equal(await jobs.get("separate"), null);
+  assert.equal(errors.mock.callCount(), 1);
+  assert.deepEqual(scripts.sort(), ["base", "separate"]);
+  assert.deepEqual(styles, new Set(["separate"]));
+  page.dispatchEvent(new Event("pagehide"));
 });
 
 test("配置按字段合并，默认值不写回，读取失败保留原文件", async t => {
@@ -434,18 +481,57 @@ test("网页主帧和子帧只接收允许在网页执行的脚本配置", t => 
   ]);
 });
 
-test("异步激活失败时逆序释放依赖链，保留无关插件和客户端网络监听", async t => {
-  const handlers = new Map();
-  const events = [];
+function mockMain(t) {
   const app = new EventEmitter();
-  t.mock.method(electron.ipcMain, "handle", (name, fn) => handlers.set(name, fn));
   electron.ipcMain.removeHandler = name => handlers.delete(name);
   electron.app.once = app.once.bind(app);
   t.after(() => {
+    app.emit("will-quit");
     delete electron.app.once;
     delete electron.ipcMain.removeHandler;
     delete global.recordPluginEvent;
   });
+  return app;
+}
+
+test("客户端就绪或窗口创建失败后注销 IPC 和后续钩子", async t => {
+  mockMain(t);
+  const events = [];
+  global.recordPluginEvent = value => events.push(value);
+  for (const id of ["ready", "window", "other"]) {
+    const dir = path.join(BiliLoader.path.plugins, id);
+    fixture(dir, id, "1.0.0", { injects: { main: "main.js" } });
+    fs.writeFileSync(path.join(dir, "main.js"), `
+      exports.onActivate = ctx => ctx.ipc.handle("test", () => true);
+      exports.onBiliAppReady = (_, ctx) => {
+        if (ctx.pluginId === "ready") throw new Error("ready failed");
+      };
+      exports.onBrowserWindowCreated = async (_, ctx) => {
+        recordPluginEvent(ctx.pluginId);
+        if (ctx.pluginId === "window") throw new Error("window failed");
+      };
+    `);
+  }
+  loadPluginsIfEnabled();
+  const loader = new PluginMainLoader();
+  loader.initialize();
+  loader.onBiliAppReady({});
+  const win = { webContents: { session: {} } };
+  loader.onBrowserWindowCreated(win);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(events.sort(), ["other", "window"]);
+  events.length = 0;
+  loader.onBrowserWindowCreated(win);
+  assert.deepEqual(events, ["other"]);
+  for (const id of ["ready", "window", "other"]) {
+    assert.equal(handlers.has("BiliLoader.plugin." + id), id === "other");
+  }
+});
+
+test("异步激活失败时逆序释放依赖链，保留无关插件和客户端网络监听", async t => {
+  const app = mockMain(t);
+  const events = [];
+  const pluginChannels = () => [...handlers.keys()].filter(key => key.startsWith("BiliLoader.plugin."));
   global.recordPluginEvent = value => events.push(value);
   const dependencies = { base: [], bridge: ["base"], child: ["bridge"], other: [] };
   for (const [id, deps] of Object.entries(dependencies)) {
@@ -481,12 +567,12 @@ test("异步激活失败时逆序释放依赖链，保留无关插件和客户�
   assert.match(BiliLoader.pluginErrors.base, /activation failed/);
   assert.match(BiliLoader.pluginErrors.bridge, /base/);
   assert.match(BiliLoader.pluginErrors.child, /bridge/);
-  assert.deepEqual([...handlers.keys()], ["BiliLoader.plugin.other"]);
+  assert.deepEqual(pluginChannels(), ["BiliLoader.plugin.other"]);
   assert.equal(webRequest.onBeforeRequest, original);
   assert.equal(listener, client);
   assert.deepEqual(events, ["dispose child", "dispose base", "ready other"]);
   app.emit("will-quit");
-  assert.equal(handlers.size, 0);
+  assert.deepEqual(pluginChannels(), []);
   assert.deepEqual(events, ["dispose child", "dispose base", "ready other", "dispose other"]);
 });
 
