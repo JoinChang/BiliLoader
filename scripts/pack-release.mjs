@@ -188,8 +188,8 @@ function main() {
   const { version, tag } = verifyVersions(options.tag);
   console.log(`版本校验通过: ${tag} (${version})`);
   runSyntaxChecks();
-  execFileSync(process.execPath, ["--test", "tests/plugin-runtime.test.cjs"], {
-    cwd: ROOT,
+  execFileSync(process.execPath, ["--test"], {
+    cwd: path.join(ROOT, "tests"),
     stdio: "inherit",
   });
 

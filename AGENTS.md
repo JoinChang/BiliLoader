@@ -39,8 +39,7 @@ BiliLoader/
 │   ├── install.js          # Platform setup entry
 │   ├── inject.js           # ASAR bootstrap
 │   └── pack-release.mjs    # Version checks, syntax checks and packaging
-├── tests/
-│   └── plugin-runtime.test.cjs
+├── tests/                  # *.test.cjs suites and shared Electron fixtures
 ├── .mcp.json               # MCP server configuration
 └── package.json            # Root workspace
 ```
@@ -83,13 +82,22 @@ Connects to Electron's CDP on a configurable port (default 9222). Provides tools
 ## Development Commands
 
 ```bash
-npm ci --ignore-scripts                    # Install test dependencies
-node --test tests/plugin-runtime.test.cjs   # Plugin and IPC regression tests
+npm ci --ignore-scripts                     # Install test dependencies
+node --test                                 # All regression tests
 node scripts/pack-release.mjs --check-only  # Versions, JS syntax and regression tests
 npm run setup                               # Install into the client
 ```
 
 Electron loads the source files directly. For startup or injection changes, use an isolated client copy with a temporary `BILILOADER_PROFILE` and a separate `--user-data-dir`. Verify staged changes across cold starts.
+
+## Regression Tests
+
+- Name the concrete failure a user or plugin author could observe. Extend an existing case for the same behavior. Keep independently failing scenarios separate.
+- Skip tests that only match source text, repeat a trivial forwarding call or verify a mock's own behavior.
+- Put suites in `tests/*.test.cjs` and reuse `tests/helpers.cjs` for Electron and profile setup. The release script discovers suites automatically.
+- Exercise the normal entry point. Mock external boundaries and trigger failures at the operation under test. For example, simulate a failed file replacement with valid JSON to test a failed save.
+- Assert results such as persisted data, delivered events, access decisions and resource cleanup. Check exact wording, log counts or ordering only when the contract requires them.
+- For a regression fix, verify that the test catches the original failure and passes with the fix. State which behavior still needs a real Electron client.
 
 ## Code Conventions
 
